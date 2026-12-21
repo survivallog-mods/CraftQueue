@@ -88,7 +88,7 @@ if ($PackageOnly) { Write-Host ('package-only done: ' + $zip); exit 0 }
 # 失败语义：HTTP 404 = 首版起建；其余失败（网络/5xx）throw 中止发版——一次网络抖动静默把
 # 全史台账重置成单行是本文件最贵的坏法，此时 GitHub release 未发、无半态。
 # 同版本行先剔除（删 release 补发场景防双行）。
-$cosBase = 'https://survival-log-1302318873.cos.ap-shanghai.myqcloud.com'
+$cosBase = 'https://static.nightmods.cn'
 $versPath = Join-Path $env:TEMP ('versions_' + $modName + '.json')
 $vrows = New-Object System.Collections.Generic.List[object]
 try {
