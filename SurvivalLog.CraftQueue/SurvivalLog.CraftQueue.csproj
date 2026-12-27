@@ -4,7 +4,7 @@
     <TargetFramework>net6.0</TargetFramework>
     <AssemblyName>SurvivalLog.CraftQueue</AssemblyName>
     <RootNamespace>SurvivalLog.CraftQueue</RootNamespace>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <DebugType>embedded</DebugType>
@@ -45,6 +45,10 @@
     </Reference>
     <Reference Include="R3">
       <HintPath>E:\SteamLibrary\steamapps\common\Survival Log\BepInEx\interop\R3.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="ObservableCollections">
+      <HintPath>E:\SteamLibrary\steamapps\common\Survival Log\BepInEx\interop\ObservableCollections.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="Vuplex.WebView">

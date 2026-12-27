@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using GameCore.HotUpdate;
 using GameCore.HotUpdate.Battle.Logic;
+using GameCore.HotUpdate.ReduxUI;
 
 namespace SurvivalLog.CraftQueue;
 
@@ -38,8 +39,20 @@ internal static class MaterialPicker
     private static readonly HashSet<int> NonStorageFurnitureIds = new()
         { 313, 80033, 80164, 1024, 1025, 1026, 1027, 1028, 42033, 66196, 330, 384, 389, 9126 };
 
+    private static bool _hasUiSnapshot;
+    private static List<long> _uiTabs = new();
+    private static List<long> _uiHomeStorages = new();
     private static List<long> _cabinetOwners = new();
     private static float _cabinetScanAt = -999f;
+
+    internal static void ResetCache()
+    {
+        _hasUiSnapshot = false;
+        _uiTabs = new List<long>();
+        _uiHomeStorages = new List<long>();
+        _cabinetOwners = new List<long>();
+        _cabinetScanAt = -999f;
+    }
 
     private static GameCore.HotUpdate.Battle.Logic.ItemManager IM()
         => GameCore.HotUpdate.BaseSingleton<BattleLogicWorld>.Instance._ItemManager;
@@ -240,20 +253,104 @@ internal static class MaterialPicker
         return total;
     }
 
-    /// <summary>取料 owner 链：背包 → 柜子（5s 缓存扫描）→ 抽屉。台面/页签源不参与（Ruling）。</summary>
+    /// <summary>取料 owner 链：与官方工作台 GetAllLinkedOwnerIds 同源（背包 → CabinetTabs [+ HomeStorages] → 抽屉）；
+    /// 界面开启时刷新快照并缓存供后台补料沿用，从未开台时兜底全屋家图扫描。台面/页签源不参与（Ruling）。</summary>
     private static List<long> CollectOwners()
     {
-        var owners = new List<long>();
         long bagOwner = 0;
         try { bagOwner = ActionDispatcher.GetLeadingRoleAgentId(); } catch { }
-        if (bagOwner != 0) owners.Add(bagOwner);
-        owners.AddRange(CabinetOwners());
         var drawer = DrawerOwner();
-        if (drawer != 0) owners.Add(drawer);
+        TryRefreshUiSnapshot();
+        var fallback = _hasUiSnapshot ? null : CabinetOwners();
+        return BuildOwnerChain(bagOwner, drawer, _hasUiSnapshot, _uiTabs, CraftFromHomeStorageEnabled(), _uiHomeStorages, fallback);
+    }
+
+    /// <summary>汇总取料容器序（纯函数，可单测）：背包最前、抽屉置尾、全程去重跳 0。</summary>
+    internal static List<long> BuildOwnerChain(
+        long bagOwner,
+        long drawerOwner,
+        bool hasUiSnapshot,
+        IReadOnlyList<long> uiTabs,
+        bool includeHomeStorages,
+        IReadOnlyList<long> uiHomeStorages,
+        IReadOnlyList<long> fallbackCabinets)
+    {
+        var owners = new List<long>();
+        var seen = new HashSet<long>();
+        void Append(long id)
+        {
+            if (id != 0 && seen.Add(id)) owners.Add(id);
+        }
+        void AppendAll(IReadOnlyList<long> list)
+        {
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i] != 0 && list[i] != drawerOwner) Append(list[i]);
+        }
+
+        Append(bagOwner);
+        if (hasUiSnapshot)
+        {
+            AppendAll(uiTabs);
+            if (includeHomeStorages) AppendAll(uiHomeStorages);
+        }
+        else
+        {
+            AppendAll(fallbackCabinets);
+        }
+        Append(drawerOwner);
         return owners;
     }
 
-    /// <summary>柜子 owner 清单（5s 缓存）：官方 GetFurnituresWithBag 枚举 + 功能包/家具排除。</summary>
+    private static void TryRefreshUiSnapshot()
+    {
+        try
+        {
+            if (!BaseSingleton<ReduxUISystem>.IsInstanceCreated) return;
+            var rus = BaseSingleton<ReduxUISystem>.Instance;
+            if (rus == null || !rus.IsUIActive(QueueUi.ToolTableStateType)) return;
+            var st = rus.GetStateByUI(QueueUi.ToolTableStateType)?.TryCast<State_Web_ToolTable>();
+            var tabs = st?.CabinetTabs;
+            if (tabs == null) return;
+
+            var freshTabs = new List<long>(tabs.Count);
+            for (int i = 0; i < tabs.Count; i++)
+            {
+                long owner = 0;
+                try { owner = tabs[i]?.OwnerId?.Value ?? 0; } catch { }
+                if (owner != 0) freshTabs.Add(owner);
+            }
+
+            var freshHome = new List<long>();
+            var homes = st.HomeStorages;
+            if (homes != null)
+            {
+                for (int i = 0; i < homes.Count; i++)
+                {
+                    long owner = 0;
+                    try { var h = homes[i]; if (h != null) owner = h.OwnerId; } catch { }
+                    if (owner != 0) freshHome.Add(owner);
+                }
+            }
+
+            _uiTabs = freshTabs;
+            _uiHomeStorages = freshHome;
+            _hasUiSnapshot = true;
+        }
+        catch { }
+    }
+
+    private static bool CraftFromHomeStorageEnabled()
+    {
+        try
+        {
+            return BaseSingleton<SettingManager>.IsInstanceCreated &&
+                   BaseSingleton<SettingManager>.Instance.GetCraftFromHomeStorage();
+        }
+        catch { return false; }
+    }
+
+    /// <summary>兜底柜子 owner 清单（5s 缓存）：仅在无工作台 UI 快照时启用，与官方 AE_OpenHandMade 同参全屋家图枚举。</summary>
     private static List<long> CabinetOwners()
     {
         var now = UnityEngine.Time.unscaledTime;
@@ -269,7 +366,7 @@ internal static class MaterialPicker
             try { mapId = am.GetHomeMapId(); } catch { }
             if (mapId == 0 || dict == null) return _cabinetOwners = fresh;
             Il2CppSystem.Collections.Generic.List<Furniture> withBag = null;
-            try { withBag = am.GetFurnituresWithBag(mapId, true, false, false); } catch { }
+            try { withBag = am.GetFurnituresWithBag(mapId, true, true, false); } catch { }
             if (withBag == null) return _cabinetOwners = fresh;
             for (int i = 0; i < withBag.Count; i++)
             {

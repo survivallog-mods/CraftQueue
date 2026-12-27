@@ -148,6 +148,7 @@ internal static class QueueRunner
             QueueState.StaminaPaused = false;
             QueueState.JustFinishedTaskId = 0;
             QueueState.JustDoneAt = -999f;
+            MaterialPicker.ResetCache();
             _busyFurnId = 0;
         }
         RefreshRuntimeFields();

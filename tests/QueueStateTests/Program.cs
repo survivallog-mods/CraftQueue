@@ -93,6 +93,29 @@ internal static class Program
         var r6 = MaterialPicker.GroupSets(P((1, 10, 3)), U((10, 3)), 2);
         Check("分组:池不足null", r6 == null);
 
+        // ── 容器扫描范围 BuildOwnerChain（与官方 GetAllLinkedOwnerIds 同源）──
+        bool SeqEq(System.Collections.Generic.List<long> actual, params long[] expected)
+        {
+            if (actual == null || actual.Count != expected.Length) return false;
+            for (int i = 0; i < expected.Length; i++) if (actual[i] != expected[i]) return false;
+            return true;
+        }
+        // ① UI 快照优先：保留跨楼层可见页签，忽略关闭状态的 HomeStorages 与被筛选隐藏的 fallback 柜
+        var o1 = MaterialPicker.BuildOwnerChain(1, 99, true, new long[] { 10, 20 }, false, new long[] { 30 }, new long[] { 10, 40 });
+        Check("容器链:UI快照对齐可见页签", SeqEq(o1, 1, 10, 20, 99), string.Join(",", o1));
+        // ② 官方全屋储物制作开启时并入 HomeStorages
+        var o2 = MaterialPicker.BuildOwnerChain(1, 99, true, new long[] { 10 }, true, new long[] { 20, 30 }, new long[] { 40 });
+        Check("容器链:全屋储物开启并入HomeStorages", SeqEq(o2, 1, 10, 20, 30, 99), string.Join(",", o2));
+        // ③ UI 快照合法为空（无柜页签且关全屋储物）不回退自扫
+        var o3 = MaterialPicker.BuildOwnerChain(1, 99, true, Array.Empty<long>(), false, new long[] { 30 }, new long[] { 40, 50 });
+        Check("容器链:空快照不回退全屋自扫", SeqEq(o3, 1, 99), string.Join(",", o3));
+        // ④ 无 UI 快照时回退全屋兜底列表
+        var o4 = MaterialPicker.BuildOwnerChain(1, 99, false, new long[] { 10 }, true, new long[] { 20 }, new long[] { 40, 50 });
+        Check("容器链:无快照走兜底列表", SeqEq(o4, 1, 40, 50, 99), string.Join(",", o4));
+        // ⑤ 去重与跳 0，背包首、抽屉尾
+        var o5 = MaterialPicker.BuildOwnerChain(1, 99, true, new long[] { 0, 1, 10, 10, 99 }, true, new long[] { 10, 20, 0, 99 }, Array.Empty<long>());
+        Check("容器链:去重跳0且抽屉置尾", SeqEq(o5, 1, 10, 20, 99), string.Join(",", o5));
+
         Console.WriteLine(_fails == 0 ? "ALL GREEN" : $"{_fails} FAILED");
         Environment.Exit(_fails == 0 ? 0 : 1);
     }
