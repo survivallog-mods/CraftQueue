@@ -8,34 +8,34 @@ using GameCore.HotUpdate.ReduxUI;
 namespace SurvivalLog.CraftQueue;
 
 /// <summary>
-/// 串行队列 runner：0.5s 节流轮询，一次派发一件。
-/// 入队仅原地记账不搬进抽屉；派发时按需现场选料（大堆自动临拆独立占格），
-/// 完工通过 ProductCollector 归置成品并经 CraftConsumeGuard 防误吞整堆。
+/// 串行队列 runner：帧级完成检测与无缝衔接、按需现场选料与临拆、支持一键配方树入队与整批取消。
 /// </summary>
 internal static class QueueRunner
 {
     private const float RecoverRetrySeconds = 2f;
+    private const float InterCraftGapSeconds = 0.15f;
 
     private static float _nextPoll;
-    private static float _lastPauseProbe = -999f;
     private static float _resumeAt;
     private static float _lastQueueActivityAt = -999f;
     private static Dictionary<long, long> _preProductIds;
     private static long _busyFurnId;
     private static int _dispatchTick;
     private static bool _everMaking;
+    private static float _lastPushedDur;
     private static BattleLogicWorld _worldRef;
     private static readonly Dictionary<int, float> _retryAt = new();
 
-    /// <summary>帧入口：同帧抵消官方完成冻结 + 帧级完成检测 + 0.5s 节流轮询。</summary>
+    /// <summary>帧入口：同帧抵消完成冻结 + 帧级完成检测 + 到点无缝派发 + 0.5s 节流轮询。</summary>
     internal static void FastPoll()
     {
+        float now = UnityEngine.Time.unscaledTime;
         try
         {
             for (int i = 0; i < QueueState.Tasks.Count; i++)
                 if (QueueState.Tasks[i].Status == TaskStatus.Dispatched)
                 {
-                    _lastQueueActivityAt = UnityEngine.Time.unscaledTime;
+                    _lastQueueActivityAt = now;
                     break;
                 }
         }
@@ -45,34 +45,71 @@ internal static class QueueRunner
 
         if (_busyFurnId != 0)
         {
-            if (UnityEngine.Time.unscaledTime - _lastPauseProbe > 2f)
-            {
-                _lastPauseProbe = UnityEngine.Time.unscaledTime;
-                try { CraftQueuePlugin.Log.LogWarning($"[CraftQueue.Runner][探针2] 制作中：IsPause={WorkbenchOps.World()?.IsPause} timeScale={UnityEngine.Time.timeScale}"); } catch { }
-            }
             try
             {
                 var busy = QueueState.Tasks.FirstOrDefault(t => t.Status == TaskStatus.Dispatched);
                 if (busy != null)
                 {
                     var st = WorkbenchOps.TTM().GetToolTableState(_busyFurnId);
-                    if (st != HandMadeState.Making && st != HandMadeState.Idle)
+                    if (st == HandMadeState.Making)
                     {
-                        var sw0 = System.Diagnostics.Stopwatch.StartNew();
+                        SyncLiveMakingProgress();
+                    }
+                    else if (st != HandMadeState.Idle)
+                    {
                         Poll();
-                        sw0.Stop();
-                        CraftQueuePlugin.Log.LogInfo($"[CraftQueue.Runner][探针] 完成帧：mod 收尾 {sw0.ElapsedMilliseconds}ms，本帧 dt={UnityEngine.Time.unscaledDeltaTime * 1000f:F0}ms");
+                        QueueUi.PushSnapshotNow();
                         return;
                     }
                 }
             }
             catch { }
         }
+        else if (!QueueState.StaminaPaused && now >= _resumeAt && HasDispatchableQueued())
+        {
+            // 件间极短错峰到达后立刻派发下一件（不等 0.5s 轮询门闩），保证连续制作无缝衔接
+            _nextPoll = now + 0.5f;
+            try
+            {
+                Poll();
+                QueueUi.PushSnapshotNow();
+            }
+            catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Runner] 衔接派发异常: " + e.Message); }
+            return;
+        }
 
-        if (UnityEngine.Time.unscaledTime < _nextPoll) return;
-        _nextPoll = UnityEngine.Time.unscaledTime + 0.5f;
+        if (now < _nextPoll) return;
+        _nextPoll = now + 0.5f;
         try { Poll(); }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Runner] 轮询异常: " + e.Message); }
+    }
+
+    private static bool HasDispatchableQueued()
+    {
+        for (int i = 0; i < QueueState.Tasks.Count; i++)
+        {
+            var t = QueueState.Tasks[i];
+            if (t.Status == TaskStatus.Queued && !QueueState.HasBlockedPredecessorInBatch(t))
+                return true;
+        }
+        return false;
+    }
+
+    private static void SyncLiveMakingProgress()
+    {
+        if (!WorkbenchOps.TryReadMakingProgress(_busyFurnId, out var elapsed, out var dur)) return;
+        QueueState.MakingElapsed = elapsed;
+        QueueState.MakingDuration = dur;
+        // 仅在首次拿到真实时长或倍速/暂停态明显变化时即刻回推，避免每帧刷屏
+        bool changed = (_lastPushedDur <= 0f && dur > 0f) ||
+                       (_lastPushedDur > 0f && dur < 0f) ||
+                       (_lastPushedDur < 0f && dur > 0f) ||
+                       (dur > 0f && _lastPushedDur > 0f && Math.Abs(dur - _lastPushedDur) > 0.25f);
+        if (changed)
+        {
+            _lastPushedDur = dur;
+            QueueUi.PushSnapshotNow();
+        }
     }
 
     private static void Poll()
@@ -86,10 +123,12 @@ internal static class QueueRunner
                 CraftQueuePlugin.Log.LogInfo("[CraftQueue.Runner] 世界重建：队列与账本清空（材料留在原处）");
             QueueState.ClearAll();
             MaterialPicker.ResetCache();
+            RecipePlanner.ResetCache();
             CraftConsumeGuard.ClearActive();
             _retryAt.Clear();
             _busyFurnId = 0;
             _everMaking = false;
+            _lastPushedDur = 0f;
         }
         WorkbenchOps.RefreshRuntimeFields();
 
@@ -110,7 +149,8 @@ internal static class QueueRunner
         TryRecoverAllBlocked();
 
         if (UnityEngine.Time.unscaledTime < _resumeAt) return;
-        var next = QueueState.Tasks.FirstOrDefault(t => t.Status == TaskStatus.Queued);
+        var next = QueueState.Tasks.FirstOrDefault(t =>
+            t.Status == TaskStatus.Queued && !QueueState.HasBlockedPredecessorInBatch(t));
         if (next != null)
         {
             TryDispatch(next);
@@ -123,69 +163,25 @@ internal static class QueueRunner
         }
     }
 
-    // ── 入队（QueueUi 调，零搬运原地记账）─────────────────────────────
+    // ── 一键配方树入队（QueueUi 调，零搬运原地记账）──────────────────
 
-    internal static bool Enqueue(int qty, string recipeKey, out string failMsg)
+    internal static bool Enqueue(int qty, string recipeKey, out string failMsg) =>
+        EnqueueTree(recipeKey, qty, out _, out _, out failMsg);
+
+    internal static bool EnqueueTree(
+        string recipeKey,
+        int qty,
+        out int addedCount,
+        out string targetName,
+        out string failMsg)
     {
+        addedCount = 0;
+        targetName = "";
         failMsg = "";
         qty = Math.Clamp(qty, 1, 99);
-        var im = WorkbenchOps.IM();
-        var cm = WorkbenchOps.CM();
-        long benchOwner = CraftGate.BenchOwner();
-        if (benchOwner == 0) { failMsg = "工作台未打开"; return false; }
 
-        Il2CppSystem.Collections.Generic.List<ItemData> bench = null;
-        try { bench = im.GetItemDataList(benchOwner); } catch { }
-
-        Config_ProductionList benchCfg = null;
-        var matIds = new Il2CppSystem.Collections.Generic.List<int>();
-        if (bench != null)
-        {
-            for (int i = 0; i < bench.Count; i++)
-            {
-                int cid = 0, cnt = 0;
-                try { cid = bench[i].ItemConfigId; cnt = bench[i].ItemCount; } catch { continue; }
-                for (int k = 0; k < cnt; k++) matIds.Add(cid);
-            }
-        }
-        if (matIds.Count > 0)
-        {
-            try { benchCfg = cm.GetProductionByMaterials(matIds)?.Item1; } catch { }
-        }
-
-        int keyRecipeId = string.IsNullOrEmpty(recipeKey) ? 0 : CraftGate.ResolveRecipe(recipeKey);
-        bool benchMatches = benchCfg != null && (keyRecipeId <= 0 || benchCfg.ID == keyRecipeId);
-        Config_ProductionList cfg;
-        if (benchMatches)
-        {
-            cfg = benchCfg;
-        }
-        else
-        {
-            if (keyRecipeId <= 0)
-            {
-                failMsg = matIds.Count > 0 ? "台面上的材料不构成配方" : "请先在制造笔记选择配方";
-                return false;
-            }
-            cfg = MaterialPicker.ProductionCfg(keyRecipeId);
-        }
-
-        if (cfg?.MaterialList == null) { failMsg = "配方不可用"; return false; }
-
-        // 原地核算余量：台面恰好是本配方时把台面料计入可用量，核算通过后用官方清空归还原容器
-        long extraOwner = benchMatches ? benchOwner : 0;
-        if (!MaterialPicker.CanEnqueue(cfg.MaterialList, qty, extraOwner, out var unit, out var pf, out var lackIds))
-        {
-            failMsg = pf switch
-            {
-                PickFail.Shortage => lackIds.Count > 0
-                    ? $"材料不足（需 {qty} 份，缺：{string.Join("、", lackIds.Select(MaterialPicker.ItemName))}）"
-                    : $"材料不足（需 {qty} 份）",
-                PickFail.Variant => "含染料变体的配方暂不支持队列",
-                _ => "配方不可用",
-            };
+        if (!RecipePlanner.PlanForEnqueue(recipeKey, qty, out var plan, out var nodeById, out var benchMatches, out failMsg))
             return false;
-        }
 
         if (benchMatches)
         {
@@ -193,65 +189,88 @@ internal static class QueueRunner
             catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Runner] 归还台面材料异常: " + e.Message); }
         }
 
-        string name = ""; int icon = 0; bool isFurn = false;
-        try
+        int batchId = QueueState.AllocateBatchId();
+        var targetStep = plan.Steps.FirstOrDefault(s => s.IsTarget);
+        targetName = string.IsNullOrEmpty(targetStep.ProductName) ? "配方" : targetStep.ProductName;
+
+        for (int i = 0; i < plan.Steps.Count; i++)
         {
-            var pid = cfg.ProductID != null && cfg.ProductID.Count > 0 ? cfg.ProductID[0] : 0;
-            if (pid > 0)
+            var s = plan.Steps[i];
+            if (!nodeById.TryGetValue(s.RecipeId, out var node)) continue;
+            var t = new CraftTask
             {
-                icon = pid;
-                isFurn = ToolTableManager.IsFurniturePackageItem(pid);
-                var item = cm.Get_Config_Item(pid);
-                if (item != null)
-                {
-                    name = item.ItemName_Local;
-                    if (string.IsNullOrEmpty(name)) name = item.ItemName;
-                }
-            }
+                BatchId = batchId,
+                RecipeKey = "cfg:" + s.RecipeId,
+                ProductName = s.ProductName,
+                ProductConfigId = s.ProductId,
+                ProductIconId = s.ProductId,
+                ProductYield = Math.Max(1, s.Yield),
+                IsSubTask = !s.IsTarget,
+                ForProductName = targetName,
+                Left = s.Crafts,
+                Total = s.Crafts,
+                IsFurniture = s.IsFurniture,
+                Status = TaskStatus.Queued,
+            };
+            foreach (var kv in node.UnitMaterials) t.UnitMaterials[kv.Key] = kv.Value;
+            QueueState.Add(t);
+            addedCount++;
         }
-        catch { }
 
-        var t = new CraftTask
-        {
-            RecipeKey = "cfg:" + cfg.ID,
-            ProductName = string.IsNullOrEmpty(name) ? "配方" : name,
-            ProductIconId = icon,
-            Left = qty,
-            Total = qty,
-            IsFurniture = isFurn,
-            Status = TaskStatus.Queued,
-        };
-        foreach (var kv in unit) t.UnitMaterials[kv.Key] = kv.Value;
-
-        QueueState.Add(t);
         QueueState.SyncReservedCounts();
-        CraftQueuePlugin.Log.LogInfo($"[CraftQueue.Runner] 入队 #{t.TaskId} {t.ProductName}×{qty}（原地记账，未搬入抽屉）");
-        return true;
+        CraftQueuePlugin.Log.LogInfo(
+            $"[CraftQueue.Runner] 一键入队 Batch#{batchId} {targetName}×{qty}（共 {addedCount} 项，按拓扑序入队）");
+        return addedCount > 0;
     }
 
-    // ── 取消（QueueUi 调）────────────────────────────────────────────
+    // ── 取消单条 / 取消整批（QueueUi 调）─────────────────────────────
 
     internal static bool Cancel(int taskId, out string failMsg)
     {
         failMsg = "";
         var t = QueueState.Find(taskId);
         if (t == null) { failMsg = "任务不存在"; return false; }
-        if (t.Status == TaskStatus.Dispatched)
-        {
-            var furn = _busyFurnId;
-            try { WorkbenchOps.TTM()?.ForceEndProduction(furn); } catch { }
-            WorkbenchOps.ResetFurnState(furn);
-            CraftConsumeGuard.ClearActive();
-            ItemSplitOps.RollbackSplits(WorkbenchOps.IM(), t.SplitRecords);
-            t.CurrentIds.Clear();
-            t.CurrentExpectedCounts.Clear();
-            _busyFurnId = 0;
-            _everMaking = false;
-            CraftQueuePlugin.Log.LogInfo($"[CraftQueue.Runner] 取消制作中 #{t.TaskId}（ForceEnd+复位+临拆回滚）");
-        }
+        if (t.Status == TaskStatus.Dispatched) AbortDispatchedTask(t);
         _retryAt.Remove(taskId);
         QueueState.Remove(taskId);
         return true;
+    }
+
+    internal static bool CancelBatch(int batchId, out int removedCount, out string failMsg)
+    {
+        removedCount = 0;
+        failMsg = "";
+        if (batchId <= 0) { failMsg = "批次无效"; return false; }
+
+        for (int i = 0; i < QueueState.Tasks.Count; i++)
+        {
+            var t = QueueState.Tasks[i];
+            if (t.BatchId != batchId) continue;
+            if (t.Status == TaskStatus.Dispatched) AbortDispatchedTask(t);
+            _retryAt.Remove(t.TaskId);
+        }
+
+        removedCount = QueueState.RemoveBatch(batchId);
+        if (removedCount == 0) { failMsg = "批次不存在"; return false; }
+        CraftQueuePlugin.Log.LogInfo($"[CraftQueue.Runner] 已取消整批 Batch#{batchId}（共 {removedCount} 项）");
+        return true;
+    }
+
+    private static void AbortDispatchedTask(CraftTask t)
+    {
+        var furn = _busyFurnId;
+        try { WorkbenchOps.TTM()?.ForceEndProduction(furn); } catch { }
+        WorkbenchOps.ResetFurnState(furn);
+        CraftConsumeGuard.ClearActive();
+        ItemSplitOps.RollbackSplits(WorkbenchOps.IM(), t.SplitRecords);
+        t.CurrentIds.Clear();
+        t.CurrentExpectedCounts.Clear();
+        _busyFurnId = 0;
+        _everMaking = false;
+        _lastPushedDur = 0f;
+        QueueState.MakingElapsed = 0f;
+        QueueState.MakingDuration = 0f;
+        CraftQueuePlugin.Log.LogInfo($"[CraftQueue.Runner] 取消制作中 #{t.TaskId}（ForceEnd+复位+临拆回滚）");
     }
 
     // ── 派发（现场取料 + 按需临拆）────────────────────────────────────
@@ -284,9 +303,23 @@ internal static class QueueRunner
         _busyFurnId = furn;
         _dispatchTick = 0;
         _everMaking = false;
+        _lastPushedDur = 0f;
         _lastQueueActivityAt = UnityEngine.Time.unscaledTime;
         _preProductIds = t.ProductIconId > 0 ? ProductCollector.ScanProductIds(t.ProductIconId, furn) : null;
         t.Status = TaskStatus.Dispatched;
+
+        if (WorkbenchOps.TryReadMakingProgress(furn, out var elapsed, out var dur))
+        {
+            QueueState.MakingElapsed = elapsed;
+            QueueState.MakingDuration = dur;
+            _lastPushedDur = dur;
+        }
+        else
+        {
+            QueueState.MakingElapsed = 0f;
+            QueueState.MakingDuration = 0f;
+        }
+
         CraftQueuePlugin.Log.LogInfo(
             $"[CraftQueue.Runner] 派发 #{t.TaskId} {t.ProductName}（选 {ids.Count} 格，临拆 {splits.Count} 格）→ 家具 0x{furn:X}");
     }
@@ -300,6 +333,7 @@ internal static class QueueRunner
         if (state == HandMadeState.Making)
         {
             _everMaking = true;
+            SyncLiveMakingProgress();
             return;
         }
 
@@ -317,10 +351,12 @@ internal static class QueueRunner
             bool wasMaking = _everMaking;
             _busyFurnId = 0;
             _everMaking = false;
+            _lastPushedDur = 0f;
+            QueueState.MakingElapsed = 0f;
+            QueueState.MakingDuration = 0f;
 
             if (wasMaking)
             {
-                // 制作曾进入 Making 后被官方写回 Idle（TryCreateItem 中途查不到材料或配方变动，未扣料未产出）：不扣 Left，等待重取
                 t.Status = TaskStatus.Blocked;
                 t.BlockedReason = "制作中断：材料在制作中变动";
                 _retryAt[t.TaskId] = UnityEngine.Time.unscaledTime;
@@ -349,14 +385,9 @@ internal static class QueueRunner
         CraftConsumeGuard.ClearActive();
         bool bad = state == HandMadeState.NoReceive;
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
         WorkbenchOps.ResetFurnState(furn);
-        if (sw.ElapsedMilliseconds > 300) CraftQueuePlugin.Log.LogWarning($"[CraftQueue.Runner] 收尾耗时 复位={sw.ElapsedMilliseconds}ms");
-
-        var swp = System.Diagnostics.Stopwatch.StartNew();
         try { ProductCollector.Collect(t, furn, _preProductIds); }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Runner] 收尾异常: " + e.Message); }
-        if (swp.ElapsedMilliseconds > 300) CraftQueuePlugin.Log.LogWarning($"[CraftQueue.Runner] 收尾耗时 成品搬运={swp.ElapsedMilliseconds}ms");
 
         try
         {
@@ -369,14 +400,18 @@ internal static class QueueRunner
         }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Runner] 收下复位异常: " + e.Message); }
 
-        _lastQueueActivityAt = UnityEngine.Time.unscaledTime;
+        float now = UnityEngine.Time.unscaledTime;
+        _lastQueueActivityAt = now;
         _busyFurnId = 0;
         _everMaking = false;
+        _lastPushedDur = 0f;
+        QueueState.MakingElapsed = 0f;
+        QueueState.MakingDuration = 0f;
 
         t.Left--;
         QueueState.JustFinishedTaskId = t.TaskId;
-        QueueState.JustDoneAt = UnityEngine.Time.unscaledTime;
-        _resumeAt = UnityEngine.Time.unscaledTime + 3f;
+        QueueState.JustDoneAt = now;
+        _resumeAt = now + InterCraftGapSeconds;
         t.CurrentIds.Clear();
         t.CurrentExpectedCounts.Clear();
         t.SplitRecords.Clear();

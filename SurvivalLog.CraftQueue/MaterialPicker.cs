@@ -308,6 +308,10 @@ internal static class MaterialPicker
         return avail > 0 ? avail : 0;
     }
 
+    /// <summary>供 RecipePlanner 批量统计指定材料在取料容器链上的真实总数。</summary>
+    internal static Dictionary<int, int> CountAvailMapPublic(IEnumerable<int> configIds, long extraOwner = 0) =>
+        CountAvailMap(configIds, extraOwner);
+
     private static Dictionary<int, int> CountAvailMap(IEnumerable<int> configIds, long extraOwner)
     {
         var result = new Dictionary<int, int>();

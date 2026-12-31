@@ -5,7 +5,7 @@ using GameCore.HotUpdate.Battle.Logic;
 namespace SurvivalLog.CraftQueue;
 
 /// <summary>
-/// 工作台底层操作：查找可用后台制作台、状态直写复位、同帧抵消官方完成冻结、运行字段刷新。
+/// 工作台底层操作：查找可用后台制作台、状态直写复位、同帧抵消官方完成冻结、运行字段与真实进度刷新。
 /// 与 QueueRunner 的串行状态机解耦。
 /// </summary>
 internal static class WorkbenchOps
@@ -30,6 +30,92 @@ internal static class WorkbenchOps
     internal static long DrawerOwner()
     {
         try { return WorkbenchDrawerConfig.DrawerOwnerId; } catch { return 0; }
+    }
+
+    internal static int ItemCellArea(Config_Item cfg)
+    {
+        try
+        {
+            var sz = cfg?.Size;
+            if (sz != null && sz.Count >= 2)
+                return Math.Max(1, sz[0]) * Math.Max(1, sz[1]);
+        }
+        catch { }
+        return 1;
+    }
+
+    internal static (int usedCells, int capCells, int freeCells) GetDrawerFreeCells()
+    {
+        int used = 0;
+        int cap = QueueState.DrawerCap > 0 ? QueueState.DrawerCap : 120;
+        try
+        {
+            var im = IM();
+            var cm = CM();
+            var drawerOwner = DrawerOwner();
+            if (im != null && drawerOwner != 0)
+            {
+                try
+                {
+                    var sz = im.GetOwnerBagSize(drawerOwner);
+                    int c = sz.x * sz.y;
+                    if (c > 0) cap = c;
+                }
+                catch { }
+
+                var items = im.GetItemDataList(drawerOwner);
+                if (items != null)
+                {
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        try
+                        {
+                            var it = items[i];
+                            if (it == null || it.ItemCount <= 0) continue;
+                            var cfg = cm?.Get_Config_Item(it.ItemConfigId);
+                            used += ItemCellArea(cfg);
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+        QueueState.DrawerUsed = used;
+        QueueState.DrawerCap = cap;
+        return (used, cap, Math.Max(0, cap - used));
+    }
+
+    /// <summary>
+    /// 读取后台队列台的真实制作进度（ToolTableData.MakingTime / MakingDuration，按 timeScale 折算为墙钟秒数）。
+    /// 暂停时返回 duration=0、elapsed=当前进度比例(-ratio 语义不用，保持 elapsed∈[0,1] 与 duration=0 停驻)。
+    /// </summary>
+    internal static bool TryReadMakingProgress(long furnId, out float wallElapsed, out float wallDuration)
+    {
+        wallElapsed = 0f;
+        wallDuration = 0f;
+        if (furnId == 0) return false;
+        try
+        {
+            var map = TTM()?.ToolTableMap;
+            if (map == null || !map.TryGetValue(furnId, out var data) || data == null) return false;
+            float rawDur = data.MakingDuration;
+            if (rawDur <= 0.001f) return false;
+            float rawTime = Math.Clamp(data.MakingTime, 0f, rawDur);
+            float ts = UnityEngine.Time.timeScale;
+            var w = World();
+            if (ts <= 0.05f || (w != null && w.IsPause))
+            {
+                // 暂停态：用负 duration 传当前精确占比（-ratio），或置 duration=0 且 elapsed=rawTime/rawDur 供前端停驻
+                wallElapsed = rawTime / rawDur;
+                wallDuration = -1f;
+                return true;
+            }
+            wallElapsed = rawTime / ts;
+            wallDuration = rawDur / ts;
+            return true;
+        }
+        catch { return false; }
     }
 
     internal static void NeutralizePauseTick(float lastQueueActivityAt)
@@ -73,20 +159,10 @@ internal static class WorkbenchOps
             }
             catch { }
 
-            var im = IM();
             if (UnityEngine.Time.unscaledTime - _drawerCountAt > 5f)
             {
                 _drawerCountAt = UnityEngine.Time.unscaledTime;
-                var drawerOwner = DrawerOwner();
-                var items = im?.GetItemDataList(drawerOwner);
-                QueueState.DrawerUsed = items?.Count ?? 0;
-                try
-                {
-                    var sz = im.GetOwnerBagSize(drawerOwner);
-                    int cap = sz.x * sz.y;
-                    if (cap > 0) QueueState.DrawerCap = cap;
-                }
-                catch { }
+                GetDrawerFreeCells();
             }
         }
         catch { }
