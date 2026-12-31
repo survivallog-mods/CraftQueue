@@ -58,7 +58,7 @@ internal static class CraftGate
         try
         {
             // 诊断日志已退役（结论：native detour 未触发，配方捕获走 js 侧台面现料）
-            if (QueueState.ReservedItemIds.Count == 0) return true;   // 无预占零干预
+            if (!QueueState.HasAnyReserved) return true;   // 无预占零干预
             var key = ExtractRecipeKey(JsonData);
             if (key == null) return true;
             var recipeId = ResolveRecipe(key);
@@ -79,7 +79,7 @@ internal static class CraftGate
             foreach (var kv in need)
             {
                 if (MaterialPicker.CountAvailExcludingReserved(kv.Key, bench) < kv.Value)
-                    lack.Add("#" + kv.Key);
+                    lack.Add(MaterialPicker.ItemName(kv.Key));
             }
             if (lack.Count == 0) return true;                          // 刨除预占后仍够：放行，无感
             Ac_PopText_AddPopText.SendAction("材料已被队列任务占用（缺 " + string.Join("、", lack) + "），请补充材料或取消队列任务");
@@ -127,7 +127,7 @@ internal static class CraftGate
     {
         try
         {
-            if (QueueState.ReservedItemIds.Count == 0) return true;
+            if (!QueueState.HasAnyReserved) return true;
             var recipeId = LastRecipeId;                        // 再造=最近配方
             if (recipeId <= 0) return true;
             var cfg = MaterialPicker.ProductionCfg(recipeId);

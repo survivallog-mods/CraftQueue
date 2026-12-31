@@ -172,10 +172,10 @@
                 var idx = t.total - t.left + (t.status === 'done' ? 0 : 1);
                 var sTxt = { queued: '排队中', making: '制作中…', blocked: '已挂起', done: '完成' }[t.status] || '';
                 var note = t.furniture ? '<div class="cq-note on">家具成品将送玄关</div>' : '';
-                var blk = t.reason ? '<div class="cq-note blk">' + esc(t.reason) + '——补料后自动继续</div>' : '';
+                var blk = t.reason ? '<div class="cq-note blk">' + esc(t.reason) + (t.reason.indexOf('制作台') >= 0 ? '' : (t.reason.indexOf('空格') >= 0 ? '——腾出空格后自动继续' : '——补料后自动继续')) + '</div>' : '';
                 return '<div class="cq-task' + cls + enter + '" data-id="' + t.id + '">' +
                     '<div class="cq-top"><span class="cq-name">' + esc(t.name) + '</span><span class="cq-cnt">' + idx + ' / ' + t.total + '</span>' +
-                    '<button class="cq-cancel" data-id="' + t.id + '" title="取消（材料留在抽屉）">×</button></div>' +
+                    '<button class="cq-cancel" data-id="' + t.id + '" title="取消任务">×</button></div>' +
                     '<div class="cq-stt"><span class="cq-dot"></span><span class="s">' + sTxt + '</span></div>' +
                     '<div class="cq-bar"><i style="width:0"></i></div>' + note + blk + '</div>';
             }).join('');

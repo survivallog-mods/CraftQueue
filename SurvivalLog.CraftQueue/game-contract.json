@@ -1,12 +1,15 @@
 {
   "contractSpec": 1,
-  "verifiedGamekb": "",
+  "verifiedGamekb": "2026-12-30_27783103",
   "hooks": [
-    { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_RecipeClick", "member": "SendAction", "kind": "harmony", "sig": "(string)", "static": true, "why": "Prefix 拦截前台点配方取料防动用队列预占" },
-    { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_CraftAgain", "member": "SendAction", "kind": "harmony", "sig": "()", "static": true, "why": "Prefix 拦截再造一次防动用队列预占" }
+    { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_RecipeClick", "member": "SendAction", "kind": "harmony", "sig": "(string)", "static": true, "why": "Prefix 拦截前台点配方取料防动用队列记账材料" },
+    { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_CraftAgain", "member": "SendAction", "kind": "harmony", "sig": "()", "static": true, "why": "Prefix 拦截再造一次防动用队列记账材料" },
+    { "type": "GameCore.HotUpdate.Battle.Logic.ToolTableManager", "member": "TryCreateItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix+Finalizer 标记队列自派发家具正在完工结算" },
+    { "type": "GameCore.HotUpdate.Battle.Logic.ItemManager", "member": "ForceRemoveItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix 拦截队列完工时对被并大堆的整堆删除，改为按预期量 DecreaseItemCount" }
   ],
   "events": [
     { "kind": "redux", "name": "Ac_PopText_AddPopText" },
+    { "kind": "redux", "name": "Ac_ToolTable_ClearWorkbench" },
     { "kind": "redux", "name": "Ac_ToolTable_CraftAgain" },
     { "kind": "redux", "name": "Ac_ToolTable_RecipeClick" }
   ],
@@ -17,7 +20,8 @@
   ],
   "enums": [
     { "type": "GameCore.HotUpdate.HandMadeState", "used": [0, 1, 2, 3], "watchNew": true, "why": "轮询并直写复位 Idle/Making/WaitingReceive/NoReceive 状态机" },
-    { "type": "GameCore.HotUpdate.AttrName", "used": [103], "why": "MaxStamina=103 读取精力上限" }
+    { "type": "GameCore.HotUpdate.AttrName", "used": [103], "why": "MaxStamina=103 读取精力上限" },
+    { "type": "GameCore.HotUpdate.EnumNotify_ItemBag", "used": [3002], "why": "AddOrNotifyItem=3002 拆堆/扣件/回滚后同步前端物品格" }
   ],
   "webui": {
     "pages": [
@@ -25,8 +29,11 @@
     ]
   },
   "chains": [
-    "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 预占料冲突拦截",
+    "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 记账余量冲突拦截",
+    "Ac_ToolTable_ClearWorkbench.SendAction -> 入队前归还台面已摆配方料回原容器",
+    "ItemManager.TryFindStackSplitPos + AddItem(22, ownStack:true) + DecreaseItemCount -> 开工按需拆堆与回滚",
     "ToolTableManager.StartProduction -> GetToolTableState -> HandMadeState -> UnpackPackagesToEntrance",
+    "ToolTableManager.TryCreateItem + ItemManager.ForceRemoveItem -> CraftConsumeGuard 完工防误吞整堆",
     "QueueRunner.NeutralizePauseTick -> BattleLogicWorld.IsPause/_lastPauseCaller(\"TryCreateItem\") -> OnResume",
     "State_Web_ToolTable.IsCrafting/ResultShow -> QueueUi.OnOfficialPopupSwitch -> 写回 HandMadeState.Idle"
   ]

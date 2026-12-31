@@ -136,7 +136,7 @@ internal static class QueueUi
                     var qty = ExtractInt(seg, "qty");
                     var key = ExtractStr(seg, "key");
                     if (QueueRunner.Enqueue(qty <= 0 ? 1 : qty, key, out var failMsg))
-                        Ac_PopText_AddPopText.SendAction("已加入制作队列（材料已锁进抽屉）");
+                        Ac_PopText_AddPopText.SendAction("已加入制作队列（材料留在原处，已记账）");
                     else
                     {
                         CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 入队失败: " + failMsg);

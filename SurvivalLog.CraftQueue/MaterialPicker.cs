@@ -1,40 +1,31 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using GameCore.HotUpdate;
 using GameCore.HotUpdate.Battle.Logic;
 using GameCore.HotUpdate.ReduxUI;
 
 namespace SurvivalLog.CraftQueue;
 
-/// <summary>取料失败原因（spec §5.2/§5.6.1）。</summary>
+/// <summary>取料/入队失败原因。</summary>
 public enum PickFail
 {
     None = 0,
-    Shortage,     // 链上（刨除预占）材料不足
-    DrawerFull,   // 抽屉剩余格不够预占
-    Variant,      // 配方含染料变体材料，v1 不支持（spec §7.5）
+    Shortage,     // 链上（刨除记账）材料不足
+    Variant,      // 配方含染料变体材料，v1 不支持
     NoRecipe,     // 配方 id 查无
-    Partial,      // 只有堆叠数超过需求的实例（整件预占会超额销毁多余部分，v1 不拆堆——终审 C3）
+    NoSpace,      // 堆叠材料开工临拆时所有容器无空格
 }
 
+/// <summary>单份开工选料计划项（纯数据，可离线单测）。</summary>
+internal readonly record struct PickPlanItem(long Id, int ConfigId, int Take, bool NeedSplit);
+
 /// <summary>
-/// 取料选择器（spec §5.2）：入队时按「背包→柜子→抽屉(未预占)」选料搬进工作台抽屉并登记预占。
-///
-/// 取证基线（spec §3 与 2026-11-18 补证）：
-/// - 物品跨包移动保实例 id（OnMoveItem(itemId, from, to)；官方 CachedItemIds 跨包消耗同证）
-///   → 搬进抽屉后 id 不变，StartProduction 直接吃这些 id。
-/// - 选择性搬运 = ItemManager.TryQuickMoveItems(List&lt;long&gt;, from, to, silent)（RVA 0x430395）。
-/// - 染料判定 = DyeConfig.IsDyeMaterial(configId)（dump 实证 public static）。
-/// - 柜子扫描 = CabinetCatalog 精简版：furn.InstanceId 即 owner、Config_Furniture.BagId&gt;0 即
-///   储物容器、AgentManager.IsHomeMap 家图、排除功能包/家具（名单取自 CabinetEverywhere 实证）。
-/// Ruling（ledger）：取料池不含台面与页签源（前台工作区保护）。
+/// 取料与账本核算器：
+/// - 入队不搬材料，按真实 ItemCount 总和减去 QueueState.ReservedCounts 核算余量；
+/// - 开工时现场按「背包 → 柜子 → 抽屉」凑出 1 份精确材料：无堆叠时 0 拆堆 0 搬运，有大堆时交 ItemSplitOps 临拆。
 /// </summary>
 internal static class MaterialPicker
 {
-    // 排除名单（CabinetEverywhere CabinetCatalog 同源实证）：
-    // 功能包 BagId：1008 无人机货舱 / 1009 中控台 / 1010 备料格 / 2003 材料堆；
-    // 家具级：自制工具台 313/80033/80164、载具 1024-1028/42033、染料桶 66196、材料堆 330/384/389/9126
     private static readonly HashSet<int> NonStorageBagIds = new() { 1008, 1009, 1010, 2003 };
     private static readonly HashSet<int> NonStorageFurnitureIds = new()
         { 313, 80033, 80164, 1024, 1025, 1026, 1027, 1028, 42033, 66196, 330, 384, 389, 9126 };
@@ -54,11 +45,8 @@ internal static class MaterialPicker
         _cabinetScanAt = -999f;
     }
 
-    private static GameCore.HotUpdate.Battle.Logic.ItemManager IM()
-        => GameCore.HotUpdate.BaseSingleton<BattleLogicWorld>.Instance._ItemManager;
-
-    private static AgentManager AM()
-        => GameCore.HotUpdate.BaseSingleton<BattleLogicWorld>.Instance._AgentManager;
+    private static ItemManager IM() => BaseSingleton<BattleLogicWorld>.Instance._ItemManager;
+    private static AgentManager AM() => BaseSingleton<BattleLogicWorld>.Instance._AgentManager;
 
     private static ConfigManager CM()
     {
@@ -71,198 +59,294 @@ internal static class MaterialPicker
         try { return WorkbenchDrawerConfig.DrawerOwnerId; } catch { return 0; }
     }
 
-    private static Il2CppSystem.Collections.Generic.List<long> ToIl2CppList(List<long> src)
+    private static long BagOwner()
     {
-        var dst = new Il2CppSystem.Collections.Generic.List<long>(src.Count);
-        foreach (var v in src) dst.Add(v);
-        return dst;
+        try { return ActionDispatcher.GetLeadingRoleAgentId(); } catch { return 0; }
+    }
+
+    /// <summary>单份材料需求汇总（纯函数）。</summary>
+    internal static Dictionary<int, int> BuildUnitMap(IReadOnlyList<int> materialIds)
+    {
+        var unit = new Dictionary<int, int>();
+        if (materialIds == null) return unit;
+        for (int i = 0; i < materialIds.Count; i++)
+        {
+            int cid = materialIds[i];
+            unit.TryGetValue(cid, out var cur);
+            unit[cid] = cur + 1;
+        }
+        return unit;
+    }
+
+    private static Dictionary<int, int> BuildUnitMap(Il2CppSystem.Collections.Generic.List<int> materialIds)
+    {
+        var unit = new Dictionary<int, int>();
+        if (materialIds == null) return unit;
+        for (int i = 0; i < materialIds.Count; i++)
+        {
+            int cid = materialIds[i];
+            unit.TryGetValue(cid, out var cur);
+            unit[cid] = cur + 1;
+        }
+        return unit;
+    }
+
+    /// <summary>纯函数：核验 (可用总量 - 已记账总量) 是否够 qty 份；不够时按 unit 键顺序返回缺料 id。</summary>
+    internal static bool HasEnoughAfterReserve(
+        IReadOnlyDictionary<int, int> avail,
+        IReadOnlyDictionary<int, int> reserved,
+        IReadOnlyDictionary<int, int> unit,
+        int qty,
+        out List<int> lackConfigIds)
+    {
+        lackConfigIds = new List<int>();
+        if (unit == null || unit.Count == 0 || qty <= 0) return false;
+        foreach (var kv in unit)
+        {
+            int have = avail != null && avail.TryGetValue(kv.Key, out var h) ? h : 0;
+            int res = reserved != null && reserved.TryGetValue(kv.Key, out var r) ? r : 0;
+            long need = (long)kv.Value * qty;
+            if (have - res < need) lackConfigIds.Add(kv.Key);
+        }
+        return lackConfigIds.Count == 0;
     }
 
     /// <summary>
-    /// 为任务选料并预占（2026-11-19 全量升级，用户实测定案：入队 qty 份=锁 qty 份料）：
-    /// 选背包→柜子→抽屉(未预占)中该配方 ×qty 份的全部材料，**按份分组**（终审 P1 修复：贪心
-    /// 凑份与总量可满足不等价——混合粒度堆时总量够但单份凑不出），搬进抽屉。
-    /// 返回 List[qty]（每组=一份的实例 id 集）；空=失败（fail 说明原因）。
-    /// 实例粒度不变量（C3，2026-11-20 定案）：官方消耗按整实例销毁——预占实例 cnt≤单件该
-    /// configId 需求；大堆不选（SplitItem 实为 UseTimes 拆分对可堆叠材料恒失败、AddItem 恒
-    /// 并堆——自动拆堆无安全官方 API，大堆 Partial 引导玩家手动拆）。
+    /// 纯函数：从候选池规划 1 份开工材料。
+    /// 第一遍优先整格取 cnt &lt;= left（无堆叠时 0 拆堆）；仍有缺口时第二遍从大堆（cnt &gt; left）拆出精确剩余量。
+    /// 凑不齐返回 null（零副作用）。
     /// </summary>
-    public static List<List<long>> PickAndReserveGrouped(Il2CppSystem.Collections.Generic.List<int> materialIds, int qty, out PickFail fail)
+    internal static List<PickPlanItem> PlanOnePortion(
+        List<(long id, int cid, int cnt)> pool,
+        Dictionary<int, int> unit)
     {
+        if (pool == null || unit == null || unit.Count == 0) return null;
+        var plan = new List<PickPlanItem>();
+        var used = new Dictionary<long, int>();
+
+        foreach (var kv in unit)
+        {
+            int cid = kv.Key;
+            int left = kv.Value;
+            if (left <= 0) continue;
+
+            // 第一遍：零拆堆优先（整格消耗 avail <= left）
+            for (int i = 0; i < pool.Count && left > 0; i++)
+            {
+                var p = pool[i];
+                if (p.cid != cid) continue;
+                int avail = p.cnt - (used.TryGetValue(p.id, out var u) ? u : 0);
+                if (avail <= 0 || avail > left) continue;
+                plan.Add(new PickPlanItem(p.id, cid, avail, NeedSplit: false));
+                used[p.id] = p.cnt;
+                left -= avail;
+            }
+
+            // 第二遍：按需从大堆拆出精确剩余数量（avail > left）
+            if (left > 0)
+            {
+                for (int i = 0; i < pool.Count && left > 0; i++)
+                {
+                    var p = pool[i];
+                    if (p.cid != cid) continue;
+                    int avail = p.cnt - (used.TryGetValue(p.id, out var u) ? u : 0);
+                    if (avail <= left) continue;
+                    plan.Add(new PickPlanItem(p.id, cid, left, NeedSplit: true));
+                    used[p.id] = (used.TryGetValue(p.id, out var u2) ? u2 : 0) + left;
+                    left = 0;
+                }
+            }
+
+            if (left > 0) return null;
+        }
+        return plan;
+    }
+
+    /// <summary>入队核验（零搬运）：校验染料变体与链上可用总量（扣除队列已记账）是否够 qty 份。</summary>
+    public static bool CanEnqueue(
+        Il2CppSystem.Collections.Generic.List<int> materialIds,
+        int qty,
+        long extraOwner,
+        out Dictionary<int, int> unit,
+        out PickFail fail,
+        out List<int> lackIds)
+    {
+        unit = new Dictionary<int, int>();
+        lackIds = new List<int>();
         fail = PickFail.None;
-        var groups = new List<List<long>>();
-        var im = IM();
-        var drawerOwner = DrawerOwner();
         if (materialIds == null || materialIds.Count == 0)
         {
             fail = PickFail.NoRecipe;
-            return groups;
+            return false;
         }
-        // 染料变体：v1 直接拒绝（spec §7.5，材料实例不唯一确定）
-        for (int mi = 0; mi < materialIds.Count; mi++)
+        for (int i = 0; i < materialIds.Count; i++)
         {
             bool isDye = false;
-            try { isDye = DyeConfig.IsDyeMaterial(materialIds[mi]); } catch { }
-            if (isDye) { fail = PickFail.Variant; return groups; }
+            try { isDye = DyeConfig.IsDyeMaterial(materialIds[i]); } catch { }
+            if (isDye) { fail = PickFail.Variant; return false; }
         }
-
-        // 单份需求（重复出现=数量）
-        var unit = new Dictionary<int, int>();
-        for (int mi = 0; mi < materialIds.Count; mi++)
+        unit = BuildUnitMap(materialIds);
+        var avail = CountAvailMap(unit.Keys, extraOwner);
+        if (!HasEnoughAfterReserve(avail, QueueState.ReservedCounts, unit, qty, out lackIds))
         {
-            unit.TryGetValue(materialIds[mi], out var u);
-            unit[materialIds[mi]] = u + 1;
+            fail = PickFail.Shortage;
+            return false;
         }
-
-        // 候选池（顺序：背包 → 柜子 → 抽屉未预占；单件粒度过滤）
-        var pool = new List<(long id, int cid, int cnt, long owner)>();
-        bool overStackOnly = false;
-        foreach (var owner in CollectOwners())
-        {
-            Il2CppSystem.Collections.Generic.List<ItemData> items = null;
-            try { items = im.GetItemDataList(owner); } catch { }
-            if (items == null) continue;
-            foreach (var it in items)
-            {
-                long iid; int cid, cnt;
-                try { iid = it.InstanceId; cid = it.ItemConfigId; cnt = it.ItemCount; } catch { continue; }
-                if (!unit.ContainsKey(cid) || cnt <= 0) continue;
-                bool reserved = QueueState.ReservedItemIds.Contains(iid);
-                if (owner == drawerOwner && reserved) continue; // 抽屉只剔预占；其他源不可能预占（预占只在抽屉）
-                if (cnt > unit[cid]) { overStackOnly = true; continue; }   // 单件粒度不变量：大堆不选
-                pool.Add((iid, cid, cnt, owner));
-            }
-        }
-
-        // 按份分组（纯函数，组内 cnt≤left 上界防超取销毁放大——终审三轮 P1-1/P1-2）
-        var sets = GroupSets(pool.ConvertAll(c => (c.id, c.cid, c.cnt)), unit, qty);
-        if (sets == null)
-        {
-            // 凑不齐：曾有大堆被粒度过滤=Partial（引导拆堆），否则 Shortage
-            fail = overStackOnly ? PickFail.Partial : PickFail.Shortage;
-            return new List<List<long>>();
-        }
-        groups = sets;
-        var pickedBySrc = new Dictionary<long, List<long>>();
-        foreach (var g in groups)
-            foreach (var id in g)
-            {
-                long owner = 0;
-                foreach (var c in pool)
-                    if (c.id == id) { owner = c.owner; break; }
-                if (!pickedBySrc.TryGetValue(owner, out var list))
-                    pickedBySrc[owner] = list = new List<long>();
-                list.Add(id);
-            }
-
-        // 搬运进抽屉并核验数量（同 owner=抽屉的不搬）；不完整=已搬的留给玩家，本轮失败
-        foreach (var kv in pickedBySrc)
-        {
-            if (kv.Key == drawerOwner) continue;
-            int moved = 0;
-            try { moved = im.TryQuickMoveItems(ToIl2CppList(kv.Value), kv.Key, drawerOwner, true); } catch { }
-            if (moved != kv.Value.Count)
-            {
-                CraftQueuePlugin.Log.LogWarning(
-                    $"[CraftQueue.Picker] 搬运不完整 owner=0x{kv.Key:X} 选={kv.Value.Count} 搬={moved}（已入抽屉的散料留给玩家），放弃本次取料");
-                fail = PickFail.DrawerFull;
-                return new List<List<long>>();
-            }
-        }
-        return groups;
+        return true;
     }
 
-    /// <summary>扁平包装（调试用）：分组结果拍平。</summary>
-    public static List<long> PickAndReserve(Il2CppSystem.Collections.Generic.List<int> materialIds, int qty, out PickFail fail)
+    /// <summary>Blocked 任务恢复核验：刨除其他已记账任务后是否至少够做 1 份。</summary>
+    public static bool CanRecoverOne(Dictionary<int, int> unit)
     {
-        var flat = new List<long>();
-        foreach (var g in PickAndReserveGrouped(materialIds, qty, out fail))
-            flat.AddRange(g);
-        return flat;
+        if (unit == null || unit.Count == 0) return false;
+        var avail = CountAvailMap(unit.Keys, 0);
+        return HasEnoughAfterReserve(avail, QueueState.ReservedCounts, unit, 1, out _);
     }
 
     /// <summary>
-    /// 分组核心（纯函数，可单测）：共享候选池逐份扣减——每份每 configId 取实例凑满 unit，
-    /// 组内只取 cnt≤left 的实例（上界防超取：官方按整实例销毁，超取=多余部分被销毁）；
-    /// 池内已用实例标记 cnt=0。凑不齐任一份返回 null（零副作用——调用方判定 Partial/Shortage）。
+    /// 派发前现场取 1 份开工材料：
+    /// 仅对 PlanOnePortion 标为 NeedSplit 的大堆执行临拆，任一临拆失败自动回滚已拆部分（原子性）。
     /// </summary>
-    internal static List<List<long>> GroupSets(List<(long id, int cid, int cnt)> pool, Dictionary<int, int> unit, int qty)
+    public static bool AcquireForDispatch(
+        Dictionary<int, int> unit,
+        long fallbackFurnId,
+        ISet<long> busyIds,
+        out List<long> itemIds,
+        out Dictionary<long, int> expectedCounts,
+        out List<SplitRecord> splits,
+        out PickFail fail)
     {
-        var groups = new List<List<long>>();
-        for (int j = 0; j < qty; j++)
-        {
-            var grp = new List<long>();
-            var remaining = new Dictionary<int, int>(unit);
-            bool short_ = false;
-            foreach (var cid in unit.Keys)
-            {
-                int left = remaining[cid];
-                for (int p = 0; p < pool.Count && left > 0; p++)
-                {
-                    if (pool[p].cnt <= 0 || pool[p].cnt > left || pool[p].cid != cid) continue;
-                    grp.Add(pool[p].id);
-                    left -= pool[p].cnt;
-                    pool[p] = (pool[p].id, pool[p].cid, 0);
-                }
-                remaining[cid] = left;
-                if (left > 0) { short_ = true; break; }
-            }
-            if (short_) return null;
-            groups.Add(grp);
-        }
-        return groups;
-    }
+        itemIds = new List<long>();
+        expectedCounts = new Dictionary<long, int>();
+        splits = new List<SplitRecord>();
+        fail = PickFail.None;
 
-    /// <summary>配方配置（Enqueue 建任务用；null=查无）。</summary>
-    public static Config_ProductionList ProductionCfg(int recipeId) => CM()?.Get_Config_ProductionList(recipeId);
-
-    /// <summary>前台拦截用：链上（台面+背包+柜子+抽屉，刨除预占）某 configId 可用总数；
-    /// extraOwner=前台判定时的台面（spec §5.6.1 台面计入可用量，终审 I8——官方取料顺序
-    /// 台面最前，台面已有料本就减少本次取料需求；漏数=误拦正常前台摆料，2026-11-19 实证修复）。</summary>
-    public static int CountAvailExcludingReserved(int configId, long extraOwner = 0)
-    {
         var im = IM();
-        var drawerOwner = DrawerOwner();
-        int total = 0;
-        if (extraOwner != 0)
+        var cm = CM();
+        if (im == null || cm == null || unit == null || unit.Count == 0)
         {
-            Il2CppSystem.Collections.Generic.List<ItemData> bench = null;
-            try { bench = im.GetItemDataList(extraOwner); } catch { }
-            if (bench != null)
-                foreach (var it in bench)
-                {
-                    try { if (it.ItemConfigId == configId) total += it.ItemCount; } catch { }
-                }
+            fail = PickFail.NoRecipe;
+            return false;
         }
+
+        var pool = new List<(long id, int cid, int cnt)>();
         foreach (var owner in CollectOwners())
         {
             Il2CppSystem.Collections.Generic.List<ItemData> items = null;
             try { items = im.GetItemDataList(owner); } catch { }
             if (items == null) continue;
-            foreach (var it in items)
+            for (int i = 0; i < items.Count; i++)
+            {
+                var it = items[i];
+                if (it == null) continue;
+                long iid; int cid, cnt; bool locked;
+                try { iid = it.InstanceId; cid = it.ItemConfigId; cnt = it.ItemCount; locked = it.Locked; }
+                catch { continue; }
+                if (locked || cnt <= 0 || !unit.ContainsKey(cid)) continue;
+                if (busyIds != null && busyIds.Contains(iid)) continue;
+                pool.Add((iid, cid, cnt));
+            }
+        }
+
+        var plan = PlanOnePortion(pool, unit);
+        if (plan == null)
+        {
+            fail = PickFail.Shortage;
+            return false;
+        }
+
+        long drawerOwner = DrawerOwner();
+        long bagOwner = BagOwner();
+        for (int i = 0; i < plan.Count; i++)
+        {
+            var p = plan[i];
+            if (!p.NeedSplit)
+            {
+                itemIds.Add(p.Id);
+                expectedCounts[p.Id] = p.Take;
+                continue;
+            }
+            if (!ItemSplitOps.TrySplitForCraft(im, cm, p.Id, p.Take, drawerOwner, bagOwner, fallbackFurnId, out var newId, out var rec))
+            {
+                ItemSplitOps.RollbackSplits(im, splits);
+                itemIds.Clear();
+                expectedCounts.Clear();
+                fail = PickFail.NoSpace;
+                return false;
+            }
+            splits.Add(rec);
+            itemIds.Add(newId);
+            expectedCounts[newId] = p.Take;
+        }
+        return true;
+    }
+
+    public static Config_ProductionList ProductionCfg(int recipeId) => CM()?.Get_Config_ProductionList(recipeId);
+
+    public static string ItemName(int configId)
+    {
+        try
+        {
+            var cfg = CM()?.Get_Config_Item(configId);
+            if (cfg != null)
+            {
+                var local = cfg.ItemName_Local;
+                if (!string.IsNullOrEmpty(local)) return local;
+                if (!string.IsNullOrEmpty(cfg.ItemName)) return cfg.ItemName;
+            }
+        }
+        catch { }
+        return "#" + configId;
+    }
+
+    /// <summary>前台拦截用：链上（台面+背包+柜子+抽屉，排除 Locked）真实总数减去队列已记账数量。</summary>
+    public static int CountAvailExcludingReserved(int configId, long extraOwner = 0)
+    {
+        var map = CountAvailMap(new[] { configId }, extraOwner);
+        int total = map.TryGetValue(configId, out var v) ? v : 0;
+        int avail = total - QueueState.GetReservedCount(configId);
+        return avail > 0 ? avail : 0;
+    }
+
+    private static Dictionary<int, int> CountAvailMap(IEnumerable<int> configIds, long extraOwner)
+    {
+        var result = new Dictionary<int, int>();
+        var filter = new HashSet<int>(configIds);
+        if (filter.Count == 0) return result;
+        var im = IM();
+        var owners = CollectOwners();
+        var seenOwners = new HashSet<long>(owners);
+        if (extraOwner != 0 && seenOwners.Add(extraOwner)) owners.Add(extraOwner);
+
+        for (int oi = 0; oi < owners.Count; oi++)
+        {
+            Il2CppSystem.Collections.Generic.List<ItemData> items = null;
+            try { items = im.GetItemDataList(owners[oi]); } catch { }
+            if (items == null) continue;
+            for (int i = 0; i < items.Count; i++)
             {
                 try
                 {
-                    if (it.ItemConfigId != configId) continue;
-                    if (owner == drawerOwner && QueueState.ReservedItemIds.Contains(it.InstanceId)) continue;
-                    total += it.ItemCount;
+                    var it = items[i];
+                    if (it == null || it.Locked || it.ItemCount <= 0) continue;
+                    int cid = it.ItemConfigId;
+                    if (!filter.Contains(cid)) continue;
+                    result.TryGetValue(cid, out var cur);
+                    result[cid] = cur + it.ItemCount;
                 }
                 catch { }
             }
         }
-        return total;
+        return result;
     }
 
-    /// <summary>取料 owner 链：与官方工作台 GetAllLinkedOwnerIds 同源（背包 → CabinetTabs [+ HomeStorages] → 抽屉）；
-    /// 界面开启时刷新快照并缓存供后台补料沿用，从未开台时兜底全屋家图扫描。台面/页签源不参与（Ruling）。</summary>
     private static List<long> CollectOwners()
     {
-        long bagOwner = 0;
-        try { bagOwner = ActionDispatcher.GetLeadingRoleAgentId(); } catch { }
+        var bag = BagOwner();
         var drawer = DrawerOwner();
         TryRefreshUiSnapshot();
         var fallback = _hasUiSnapshot ? null : CabinetOwners();
-        return BuildOwnerChain(bagOwner, drawer, _hasUiSnapshot, _uiTabs, CraftFromHomeStorageEnabled(), _uiHomeStorages, fallback);
+        return BuildOwnerChain(bag, drawer, _hasUiSnapshot, _uiTabs, CraftFromHomeStorageEnabled(), _uiHomeStorages, fallback);
     }
 
     /// <summary>汇总取料容器序（纯函数，可单测）：背包最前、抽屉置尾、全程去重跳 0。</summary>
@@ -350,7 +434,6 @@ internal static class MaterialPicker
         catch { return false; }
     }
 
-    /// <summary>兜底柜子 owner 清单（5s 缓存）：仅在无工作台 UI 快照时启用，与官方 AE_OpenHandMade 同参全屋家图枚举。</summary>
     private static List<long> CabinetOwners()
     {
         var now = UnityEngine.Time.unscaledTime;

@@ -12,42 +12,51 @@ public enum TaskStatus
     Done = 3,
 }
 
-/// <summary>一条队列任务 = 配方 × 数量，逐件派发（spec §5.1）。</summary>
+/// <summary>开工临拆记录：仅用于当前在制件的取消/被拒回滚（合并回原堆）。</summary>
+public readonly record struct SplitRecord(long SplitId, long SourceId, long SourceOwnerId, int Count);
+
+/// <summary>一条队列任务 = 配方 × 数量，原地记账、逐件派发。</summary>
 public sealed class CraftTask
 {
     public int TaskId;
     public string RecipeKey = "";
     public string ProductName = "";
     public int ProductIconId;
-    public int Left;                       // 剩余件数
-    public int Total;                      // 总件数
-    public readonly List<long> ReservedItemIds = new();   // 全任务（qty 份）已预占的材料物品 id 扁平并集（在抽屉）
-    public readonly List<List<long>> ReserveGroups = new(); // 按份分组（组[0]=下一件；派发/完成按组流转——终审 P1）
-    public readonly List<long> CurrentIds = new();        // 当前派发件的预占 id 子集（=消耗时移除的组）
+    public int Left;                                                    // 剩余件数（含在制这 1 件）
+    public int Total;                                                   // 总件数
+    public readonly Dictionary<int, int> UnitMaterials = new();         // 单件配方需求（ConfigId → 数量）
+    public readonly List<long> CurrentIds = new();                      // 当前派发件交给 StartProduction 的实例 id
+    public readonly Dictionary<long, int> CurrentExpectedCounts = new();// 当前派发件各实例预期消耗量（完工防吞堆）
+    public readonly List<SplitRecord> SplitRecords = new();             // 当前派发件临拆记录（拒绝/取消时回滚）
     public TaskStatus Status = TaskStatus.Queued;
     public string BlockedReason = "";
-    public bool IsFurniture;               // 家具包裹成品走官方原路送玄关（spec §4）
+    public bool IsFurniture;                                            // 家具包裹成品走官方原路送玄关
 }
 
 /// <summary>
-/// 队列全局状态（会话内存，不入存档——套件红线）。运行字段（精力/抽屉）由 QueueRunner 每轮刷新，
-/// SnapshotJson() 供 QueueUi 推送（字段名与原型 js 对齐，spec §5.7）。
+/// 队列全局状态（会话内存，不入存档——套件红线）。
+/// 账本按材料 ConfigId 统计全部 Queued/Dispatched 任务的预占总量，材料原地留存不搬抽屉。
 /// </summary>
 public static class QueueState
 {
     private static int _nextId = 1;
 
     public static readonly List<CraftTask> Tasks = new();
-    public static readonly HashSet<long> ReservedItemIds = new();
+    public static readonly Dictionary<int, int> ReservedCounts = new();
 
     public static float Stamina;
     public static float StaminaMax = 100f;
     public static bool StaminaPaused;
     public static int CanMake;                 // 精力还能做几件（runner 按 req 计算，js 直显）
     public static int JustFinishedTaskId;
-    public static float JustDoneAt = -999f;                 // 最近一次队列完成时刻（弹窗拦截 3s 窗）      // 刚收尾的任务（js 据此自动清官方成品弹窗；推送后由下轮签名变化清零）
+    public static float JustDoneAt = -999f;    // 最近一次队列完成时刻（弹窗拦截 3s 窗）
     public static int DrawerUsed;
     public static int DrawerCap = 120;
+
+    public static bool HasAnyReserved => ReservedCounts.Count > 0;
+
+    public static int GetReservedCount(int configId) =>
+        ReservedCounts.TryGetValue(configId, out var count) ? count : 0;
 
     public static int Add(CraftTask t)
     {
@@ -58,23 +67,42 @@ public static class QueueState
 
     public static CraftTask Find(int taskId) => Tasks.Find(t => t.TaskId == taskId);
 
-    /// <summary>出队并重建全局预占集合（spec §5.5：取消/完成后料留抽屉，仅解除预占登记）。</summary>
+    /// <summary>出队并重建全局材料账本。</summary>
     public static bool Remove(int taskId)
     {
         var t = Find(taskId);
         if (t == null) return false;
         Tasks.Remove(t);
-        SyncReservedIds();
+        SyncReservedCounts();
         return true;
     }
 
-    /// <summary>全局预占集合 = 全部任务 ReservedItemIds 并集。任务预占变动后必调。</summary>
-    public static void SyncReservedIds()
+    /// <summary>清空全队列与内存账本（读档/切档重置）。</summary>
+    public static void ClearAll()
     {
-        ReservedItemIds.Clear();
-        foreach (var t in Tasks)
-            foreach (var id in t.ReservedItemIds)
-                ReservedItemIds.Add(id);
+        Tasks.Clear();
+        ReservedCounts.Clear();
+        StaminaPaused = false;
+        JustFinishedTaskId = 0;
+        JustDoneAt = -999f;
+    }
+
+    /// <summary>重建全局材料账本 = 全部 Queued/Dispatched 任务 (UnitMaterials × Left) 汇总。Blocked 不占账。</summary>
+    public static void SyncReservedCounts()
+    {
+        ReservedCounts.Clear();
+        for (int i = 0; i < Tasks.Count; i++)
+        {
+            var t = Tasks[i];
+            if (t.Left <= 0) continue;
+            if (t.Status != TaskStatus.Queued && t.Status != TaskStatus.Dispatched) continue;
+            foreach (var kv in t.UnitMaterials)
+            {
+                if (kv.Value <= 0) continue;
+                ReservedCounts.TryGetValue(kv.Key, out var cur);
+                ReservedCounts[kv.Key] = cur + kv.Value * t.Left;
+            }
+        }
     }
 
     /// <summary>队列快照 JSON（手写拼接，零依赖；QueueUi 直接推送）。</summary>
