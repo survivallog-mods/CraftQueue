@@ -99,6 +99,7 @@ internal static class WorkbenchOps
         {
             var map = TTM()?.ToolTableMap;
             if (map == null || !map.TryGetValue(furnId, out var data) || data == null) return false;
+            if ((HandMadeState)data.State != HandMadeState.Making) return false;
             float rawDur = data.MakingDuration;
             if (rawDur <= 0.001f) return false;
             float rawTime = Math.Clamp(data.MakingTime, 0f, rawDur);
@@ -219,6 +220,8 @@ internal static class WorkbenchOps
             if (map != null && map.TryGetValue(furnId, out var data) && data != null)
             {
                 data.State = 0;
+                data.MakingTime = 0f;
+                data.MakingDuration = 0f;
                 data.CachedItemIds?.Clear();
             }
         }

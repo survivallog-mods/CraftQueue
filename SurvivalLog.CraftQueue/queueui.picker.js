@@ -1,5 +1,5 @@
 // CraftQueue 制造笔记行内小图标 + 子配方一键拆解数量确认弹窗。
-// 零轮询纪律：仅点击小图标时向 C# 请求一次子树快照（含已算好缓存的 maxQty）；
+// 零轮询纪律：仅点击小图标时经 Root 原生 vuplex 通道向 C# 请求一次子树快照（含缓存的 maxQty）；
 // 弹窗内点「最大」直接填入缓存 maxQty，点 +/− 或改数仅在本次点击/输入事件轻刷预览。
 (function () {
     'use strict';
@@ -60,27 +60,34 @@
     ].join('');
 
     var st = {
-        open: false,
-        reqId: 0,
-        key: '',
-        qty: 1,
-        iconSrc: '',
-        fallbackName: '',
-        preview: null,
-        focusHeld: false,
-        lastDoc: null,
-        lastWin: null
+        open: false, reqId: 0, key: '', qty: 1, qtyEmpty: false,
+        iconSrc: '', fallbackName: '', preview: null,
+        focusHeld: false, lastDoc: null, lastWin: null
     };
 
-    function setSearchFocus(win, on) {
+    function setSearchFocus(on) {
         if (st.focusHeld === !!on) return;
         st.focusHeld = !!on;
-        try { if (win && win.core && win.core.UnitySendEvent) win.core.UnitySendEvent('SEARCH_FOCUS', { focused: !!on }); } catch (e) { }
+        CQ.postProto('SEARCH_FOCUS', { focused: !!on });
+    }
+
+    function cleanupStale() {
+        if (!st.open && !st.focusHeld && !st.lastDoc) return;
+        st.open = false;
+        st.preview = null;
+        setSearchFocus(false);
+        st.lastDoc = null;
+        st.lastWin = null;
     }
 
     function attachPicker(doc, win) {
+        if (st.lastDoc && st.lastDoc !== doc) cleanupStale();
         st.lastDoc = doc;
         st.lastWin = win;
+        if (win && !win.__cqUnloadBound) {
+            win.__cqUnloadBound = 1;
+            win.addEventListener('pagehide', cleanupStale);
+        }
         if (!doc.getElementById('cq-picker-style')) {
             var s = doc.createElement('style'); s.id = 'cq-picker-style'; s.textContent = PICKER_CSS; doc.head.appendChild(s);
         }
@@ -97,8 +104,7 @@
                     injectRowButtons(doc, win);
                 }, 0);
             };
-            var obs = new MutationObserver(schedule);
-            obs.observe(list, { childList: true, subtree: true });
+            new MutationObserver(schedule).observe(list, { childList: true, subtree: true });
             injectRowButtons(doc, win);
         }
     }
@@ -124,7 +130,6 @@
         var list = doc.getElementById('recipe-list');
         if (!list) return;
 
-        // 1. 列表视图行内按钮（未解锁行 .craft-locked 不显示）
         var rows = list.querySelectorAll('.recipe-item');
         for (var i = 0; i < rows.length; i++) {
             var row = rows[i];
@@ -141,7 +146,6 @@
             else row.appendChild(btn);
         }
 
-        // 2. 网格视图展开详情抽屉按钮（未解锁抽屉不显示）
         var drawers = list.querySelectorAll('.note-drawer');
         for (var j = 0; j < drawers.length; j++) {
             var dr = drawers[j];
@@ -195,30 +199,32 @@
         var clampQty = function (v) { var n = parseInt(v, 10); if (!n || n < 1) return 1; return n > 99 ? 99 : n; };
         var inp = doc.getElementById('cq-qinput');
 
-        doc.getElementById('cq-mx').addEventListener('click', function () { closeModal(doc, win); });
-        doc.getElementById('cq-mcancel').addEventListener('click', function () { closeModal(doc, win); });
-        mask.addEventListener('click', function (e) { if (e.target === mask) closeModal(doc, win); });
+        doc.getElementById('cq-mx').addEventListener('click', function () { closeModal(doc); });
+        doc.getElementById('cq-mcancel').addEventListener('click', function () { closeModal(doc); });
+        mask.addEventListener('click', function (e) { if (e.target === mask) closeModal(doc); });
 
         doc.getElementById('cq-qminus').addEventListener('click', function () {
-            st.qty = clampQty(st.qty - 1); inp.value = st.qty; renderModal(doc);
+            st.qtyEmpty = false; st.qty = clampQty(st.qty - 1); inp.value = st.qty; renderModal(doc);
         });
         doc.getElementById('cq-qplus').addEventListener('click', function () {
-            st.qty = clampQty(st.qty + 1); inp.value = st.qty; renderModal(doc);
+            st.qtyEmpty = false; st.qty = clampQty(st.qty + 1); inp.value = st.qty; renderModal(doc);
         });
-        inp.addEventListener('focus', function () { inp.select(); setSearchFocus(win, true); });
+        inp.addEventListener('focus', function () { inp.select(); });
         inp.addEventListener('blur', function () {
-            setSearchFocus(win, false);
-            st.qty = clampQty(inp.value); inp.value = st.qty; renderModal(doc);
+            st.qtyEmpty = false; st.qty = clampQty(inp.value); inp.value = st.qty; renderModal(doc);
         });
         inp.addEventListener('input', function () {
             var raw = String(inp.value || '').replace(/[^\d]/g, '');
-            if (!raw) return;
-            st.qty = clampQty(raw);
+            if (!raw) { st.qtyEmpty = true; renderModal(doc); return; }
+            st.qtyEmpty = false;
+            var n = clampQty(raw);
+            st.qty = n;
+            if (String(n) !== inp.value) inp.value = String(n);
             renderModal(doc);
         });
         doc.getElementById('cq-qmax').addEventListener('click', function () {
             if (!st.preview || !st.preview.ok || st.preview.maxQty <= 0) return;
-            // 直接使用打开弹窗时 C# 算好并缓存的 maxQty，不再重算
+            st.qtyEmpty = false;
             st.qty = clampQty(st.preview.maxQty);
             inp.value = st.qty;
             renderModal(doc);
@@ -227,7 +233,7 @@
 
         doc.addEventListener('keydown', function (e) {
             if (!st.open) return;
-            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(doc, win); }
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(doc); }
             else if (e.key === 'Enter') {
                 var okBtn = doc.getElementById('cq-mok');
                 if (okBtn && !okBtn.disabled) { e.preventDefault(); e.stopPropagation(); submitModal(doc, win); }
@@ -240,9 +246,13 @@
         st.reqId++;
         st.key = key;
         st.qty = 1;
+        st.qtyEmpty = false;
         st.iconSrc = iconSrc || '';
         st.fallbackName = name || '配方';
         st.preview = null;
+
+        // 弹窗打开期间全程持有 SEARCH_FOCUS，避免点 +/−/最大 失焦导致 Esc/热键穿透到 Unity
+        setSearchFocus(true);
 
         var mask = doc.getElementById('cq-modal-mask');
         if (!mask) return;
@@ -254,24 +264,24 @@
         setTimeout(function () { if (st.open && inp) { inp.focus(); inp.select(); } }, 20);
     }
 
-    function closeModal(doc, win) {
+    function closeModal(doc) {
         st.open = false;
-        setSearchFocus(win, false);
-        var mask = doc.getElementById('cq-modal-mask');
+        st.qtyEmpty = false;
+        setSearchFocus(false);
+        var mask = doc ? doc.getElementById('cq-modal-mask') : null;
         if (mask) mask.classList.remove('open');
     }
 
     function submitModal(doc, win) {
-        if (!st.open || !st.preview || !st.preview.ok) return;
+        if (!st.open || st.qtyEmpty || !st.preview || !st.preview.ok) return;
         var okBtn = doc.getElementById('cq-mok');
         if (!okBtn || okBtn.disabled) return;
-        var qty = st.qty;
-        var key = st.key;
-        closeModal(doc, win);
-        CQ.sendCmd(win, { op: 'enqueueTree', reqId: st.reqId, key: key, qty: qty });
+        var qty = st.qty, key = st.key, rid = st.reqId;
+        closeModal(doc);
+        CQ.sendCmd(win, { op: 'enqueueTree', reqId: rid, key: key, qty: qty });
     }
 
-    // 轻量本地拆解预览（与 C# RecipePlanCore 同源，仅在收到快照或点改数时跑一次）
+    // 轻量本地拆解预览（与 C# RecipePlanCore 完全同源：区分仓库库存与多产余量）
     function planLocal(pv, qty) {
         var byId = {}, byProd = {};
         var nodes = pv.nodes || [];
@@ -284,19 +294,29 @@
         if (root.hasDye) return { ok: false, hasDye: true, steps: [], baseNeed: {}, missingBase: {}, locked: [], peakCells: 0 };
         if (!root.unlocked) return { ok: false, steps: [], baseNeed: {}, missingBase: {}, locked: [root.name], peakCells: 0 };
 
-        var avail = {};
+        var stockAvail = {}, craftedLeftover = {};
         var fs = pv.freeStock || {};
-        for (var k in fs) if (fs[k] > 0) avail[k] = fs[k];
+        for (var k in fs) if (fs[k] > 0) stockAvail[k] = fs[k];
 
         var usedStock = {}, planned = {}, orderHint = [], baseNeed = {}, missingBase = {}, locked = [], lockedSeen = {}, visiting = {};
         var hasDye = false;
 
         function consumeOrCraft(cid, need) {
             if (need <= 0) return;
-            var have = avail[cid] || 0;
-            var use = Math.min(have, need);
-            if (use > 0) { avail[cid] = have - use; usedStock[cid] = (usedStock[cid] || 0) + use; }
-            var short = need - use;
+            var rem = need;
+            if (craftedLeftover[cid] > 0) {
+                var useLo = Math.min(craftedLeftover[cid], rem);
+                craftedLeftover[cid] -= useLo;
+                rem -= useLo;
+            }
+            var have = stockAvail[cid] || 0;
+            var useStock = Math.min(have, rem);
+            if (useStock > 0) {
+                stockAvail[cid] = have - useStock;
+                usedStock[cid] = (usedStock[cid] || 0) + useStock;
+                rem -= useStock;
+            }
+            var short = rem;
             var sub = !visiting[cid] ? byProd[cid] : null;
             if (!sub) {
                 baseNeed[cid] = (baseNeed[cid] || 0) + need;
@@ -312,7 +332,7 @@
             var yld = Math.max(1, sub.yield || 1);
             var crafts = Math.ceil(short / yld);
             var left = crafts * yld - short;
-            if (left > 0) avail[cid] = (avail[cid] || 0) + left;
+            if (left > 0) craftedLeftover[cid] = (craftedLeftover[cid] || 0) + left;
             if (!planned[sub.id]) orderHint.push(sub.id);
             planned[sub.id] = (planned[sub.id] || 0) + crafts;
 
@@ -330,7 +350,6 @@
         planned[root.id] = qty;
         if (orderHint.indexOf(root.id) < 0) orderHint.push(root.id);
 
-        // Kahn 拓扑排序
         var ridByProd = {}, inDeg = {}, adj = {};
         for (var a = 0; a < orderHint.length; a++) {
             var idA = orderHint[a]; inDeg[idA] = 0; adj[idA] = [];
@@ -381,39 +400,24 @@
 
     function renderModal(doc) {
         var esc = CQ.esc;
-        var ico = doc.getElementById('cq-mico');
-        var title = doc.getElementById('cq-mtitle');
-        var sub = doc.getElementById('cq-msub');
-        var maxBtn = doc.getElementById('cq-qmax');
-        var hint = doc.getElementById('cq-qhint');
-        var alerts = doc.getElementById('cq-malerts');
-        var planWrap = doc.getElementById('cq-mplan-wrap');
-        var matsWrap = doc.getElementById('cq-mmats-wrap');
-        var okBtn = doc.getElementById('cq-mok');
+        var ico = doc.getElementById('cq-mico'), title = doc.getElementById('cq-mtitle'), sub = doc.getElementById('cq-msub');
+        var maxBtn = doc.getElementById('cq-qmax'), hint = doc.getElementById('cq-qhint'), alerts = doc.getElementById('cq-malerts');
+        var planWrap = doc.getElementById('cq-mplan-wrap'), matsWrap = doc.getElementById('cq-mmats-wrap'), okBtn = doc.getElementById('cq-mok');
         if (!title) return;
 
         ico.innerHTML = st.iconSrc ? '<img src="' + esc(st.iconSrc) + '">' : '';
         var pv = st.preview;
         if (!pv) {
-            title.textContent = st.fallbackName;
-            sub.textContent = '正在读取库存与子配方…';
-            maxBtn.textContent = '最大 -'; maxBtn.disabled = true;
-            hint.textContent = '';
-            alerts.innerHTML = '';
-            planWrap.style.display = 'none';
-            matsWrap.style.display = 'none';
-            okBtn.disabled = true; okBtn.textContent = '确认入队';
+            title.textContent = st.fallbackName; sub.textContent = '正在读取库存与子配方…';
+            maxBtn.textContent = '最大 -'; maxBtn.disabled = true; hint.textContent = ''; alerts.innerHTML = '';
+            planWrap.style.display = 'none'; matsWrap.style.display = 'none'; okBtn.disabled = true; okBtn.textContent = '确认入队';
             return;
         }
         if (!pv.ok) {
-            title.textContent = st.fallbackName;
-            sub.textContent = '';
-            maxBtn.textContent = '最大 0'; maxBtn.disabled = true;
-            hint.textContent = '';
+            title.textContent = st.fallbackName; sub.textContent = '';
+            maxBtn.textContent = '最大 0'; maxBtn.disabled = true; hint.textContent = '';
             alerts.innerHTML = '<div class="cq-alert err">' + esc(pv.error || '配方不可用') + '</div>';
-            planWrap.style.display = 'none';
-            matsWrap.style.display = 'none';
-            okBtn.disabled = true; okBtn.textContent = '无法入队';
+            planWrap.style.display = 'none'; matsWrap.style.display = 'none'; okBtn.disabled = true; okBtn.textContent = '无法入队';
             return;
         }
 
@@ -426,6 +430,7 @@
             : '当前条件下无法制作（请查看下方提示）';
 
         var plan = planLocal(pv, st.qty);
+        var blockedHard = plan.hasDye || plan.locked.length > 0;
         var alertHtml = [];
         if (plan.hasDye) {
             alertHtml.push('<div class="cq-alert err">含染料变体的配方暂不支持制作队列。</div>');
@@ -438,29 +443,34 @@
         }
         alerts.innerHTML = alertHtml.join('');
 
-        planWrap.style.display = plan.steps.length ? '' : 'none';
-        doc.getElementById('cq-mplan-t').textContent = '将按顺序加入队列（共 ' + plan.steps.length + ' 项）';
-        doc.getElementById('cq-mplan-e').textContent = '抽屉余 ' + drawerFree + ' 格 · 预计峰值占 ' + plan.peakCells + ' 格';
-        doc.getElementById('cq-mplan').innerHTML = plan.steps.map(function (s, idx) {
-            var tag = s.isTarget ? '<span class="cq-ptag goal">目标成品</span>'
-                : (s.usedStock > 0 ? '<span class="cq-ptag">已用库存 ' + s.usedStock + '</span>' : '');
-            return '<div class="cq-prow' + (s.isTarget ? ' target' : '') + '">' +
-                '<span class="cq-pidx">' + (idx + 1) + '</span>' +
-                '<span class="cq-pname">' + esc(s.name) + '</span>' + tag +
-                '<span class="cq-pqty">×' + s.crafts + '</span></div>';
-        }).join('');
+        planWrap.style.display = (!blockedHard && plan.steps.length) ? '' : 'none';
+        if (!blockedHard && plan.steps.length) {
+            doc.getElementById('cq-mplan-t').textContent = '将按顺序加入队列（共 ' + plan.steps.length + ' 项）';
+            doc.getElementById('cq-mplan-e').textContent = '抽屉余 ' + drawerFree + ' 格 · 预计峰值占 ' + plan.peakCells + ' 格';
+            doc.getElementById('cq-mplan').innerHTML = plan.steps.map(function (s, idx) {
+                var tag = s.isTarget ? '<span class="cq-ptag goal">目标成品</span>'
+                    : (s.usedStock > 0 ? '<span class="cq-ptag">已用库存 ' + s.usedStock + '</span>' : '');
+                return '<div class="cq-prow' + (s.isTarget ? ' target' : '') + '">' +
+                    '<span class="cq-pidx">' + (idx + 1) + '</span>' +
+                    '<span class="cq-pname">' + esc(s.name) + '</span>' + tag +
+                    '<span class="cq-pqty">×' + s.crafts + '</span></div>';
+            }).join('');
+        }
 
         var baseKeys = Object.keys(plan.baseNeed);
-        matsWrap.style.display = baseKeys.length ? '' : 'none';
-        var names = pv.itemNames || {}, fs = pv.freeStock || {};
-        doc.getElementById('cq-mmats').innerHTML = baseKeys.map(function (cid) {
-            var need = plan.baseNeed[cid], have = fs[cid] || 0, miss = plan.missingBase[cid] || 0;
-            return '<span class="cq-mpill' + (miss > 0 ? ' lack' : '') + '">' + esc(names[cid] || ('#' + cid)) +
-                ' ' + need + '/' + have + (miss > 0 ? '（缺 ' + miss + '）' : '') + '</span>';
-        }).join('');
+        matsWrap.style.display = (!blockedHard && baseKeys.length) ? '' : 'none';
+        if (!blockedHard && baseKeys.length) {
+            var names = pv.itemNames || {}, fs = pv.freeStock || {};
+            doc.getElementById('cq-mmats').innerHTML = baseKeys.map(function (cid) {
+                var need = plan.baseNeed[cid], have = fs[cid] || 0, miss = plan.missingBase[cid] || 0;
+                return '<span class="cq-mpill' + (miss > 0 ? ' lack' : '') + '">' + esc(names[cid] || ('#' + cid)) +
+                    ' ' + need + '/' + have + (miss > 0 ? '（缺 ' + miss + '）' : '') + '</span>';
+            }).join('');
+        }
 
-        okBtn.disabled = !plan.ok;
-        okBtn.textContent = plan.ok ? ('确认入队（' + plan.steps.length + ' 项）') : '无法入队';
+        var canSubmit = plan.ok && !st.qtyEmpty;
+        okBtn.disabled = !canSubmit;
+        okBtn.textContent = canSubmit ? ('确认入队（' + plan.steps.length + ' 项）') : (st.qtyEmpty ? '请输入数量' : '无法入队');
     }
 
     CQ.onPreview = function (data) {
@@ -470,6 +480,7 @@
     };
 
     CQ.mountHooks.push(attachPicker);
+    CQ.unmountHooks.push(cleanupStale);
     var cur = CQ.findToolTable();
     if (cur) attachPicker(cur.doc, cur.win);
 })();

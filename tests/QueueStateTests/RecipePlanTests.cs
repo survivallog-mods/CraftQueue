@@ -136,7 +136,7 @@ internal static class RecipePlanTests
                 $"crafts={(partRes.Steps.Count > 0 ? partRes.Steps[0].Crafts : -1)} used={(partRes.Steps.Count > 0 ? partRes.Steps[0].UsedFromStock : -1)}");
         }
 
-        // 5. 多产配方 ceil 与同批菱形余量复用（不重复多造）
+        // 5. 多产配方 ceil 与同批菱形余量复用（不重复多造，且多产余量不误计入 UsedFromStock）
         {
             var nS = N(1, 100, "双产部件", M((1, 1)), yield: 2);
             var nX = N(2, 101, "部件X", M((100, 1)));
@@ -144,9 +144,17 @@ internal static class RecipePlanTests
             var nA = N(4, 103, "成品A", M((101, 1), (102, 1)));
             var res = RecipePlanCore.Plan(nA, 1, ByProd(nS, nX, nY, nA), M((1, 10)));
             var sStep = res.Steps.FirstOrDefault(s => s.ProductId == 100);
-            check("拆解:单次多产余量在同批菱形分支复用",
-                res.Ok && sStep.Crafts == 1 && res.BaseNeed[1] == 1,
-                $"sCrafts={sStep.Crafts} base1={(res.BaseNeed.TryGetValue(1, out var b1) ? b1 : -1)}");
+            check("拆解:单次多产余量在同批菱形分支复用且不误计已用库存",
+                res.Ok && sStep.Crafts == 1 && sStep.UsedFromStock == 0 && res.BaseNeed[1] == 1,
+                $"sCrafts={sStep.Crafts} used={sStep.UsedFromStock} base1={(res.BaseNeed.TryGetValue(1, out var b1) ? b1 : -1)}");
+
+            // 混合：仓库现成 1 个 + 需总共 3 个 -> 补造 1 次(yield=2)产 2 个，UsedFromStock 精确为 1
+            var nX2 = N(2, 101, "部件X", M((100, 2)));
+            var resMix = RecipePlanCore.Plan(nA, 1, ByProd(nS, nX2, nY, nA), M((100, 1), (1, 10)));
+            var sMix = resMix.Steps.FirstOrDefault(s => s.ProductId == 100);
+            check("拆解:现成库存1+多产余量复用时UsedFromStock精确为1",
+                resMix.Ok && sMix.Crafts == 1 && sMix.UsedFromStock == 1,
+                $"sCrafts={sMix.Crafts} used={sMix.UsedFromStock}");
         }
 
         // 6. 染料变体拒绝与循环依赖防死循环

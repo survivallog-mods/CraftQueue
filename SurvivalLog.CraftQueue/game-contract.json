@@ -46,14 +46,14 @@
           "data-bench-rk",
           "data-note-anchor",
           "SEARCH_FOCUS",
-          "UnitySendEvent"
+          "window.vuplex.postMessage"
         ],
-        "risk": "向制造笔记行内与网格抽屉挂载小图标按钮、弹窗确认与队列面板，走 UnitySendEvent('CQ_CMD') 与 SEARCH_FOCUS"
+        "risk": "向制造笔记行内与网格抽屉挂载小图标按钮、弹窗确认与队列面板，走 Root 原生 vuplex.postMessage 发 CQ_CMD 与 SEARCH_FOCUS"
       }
     ]
   },
   "chains": [
-    "ToolTable.core.UnitySendEvent('CQ_CMD') -> Root.html buildProtocol(3) -> WebUILayer.OnMessageFromJS -> QueueUi.OnMessageFromJsPrefix -> 零轮询主线程消费",
+    "Root window.vuplex.postMessage('3\\x1EToolTable\\x1ECQ_CMD\\x1E...') -> WebUILayer.OnMessageFromJS -> QueueUi.OnMessageFromJsPrefix -> 零轮询主线程消费",
     "RecipePlanner -> Config_ProductionList / ToolTableManager.IsProductionCraftUnlocked / Config_Item.Size+StackLimit -> RecipePlanCore 递归拆解与拓扑排序",
     "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 记账余量冲突拦截",
     "Ac_ToolTable_ClearWorkbench.SendAction -> 入队前归还台面已摆配方料回原容器",

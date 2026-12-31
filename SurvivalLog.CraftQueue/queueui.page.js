@@ -1,5 +1,5 @@
 // CraftQueue 队列面板核心（注入 Root 主文档，跨 iframe#ToolTable 挂 DOM）。
-// 零轮询事件直推主通道：win.core.UnitySendEvent('CQ_CMD', payload)；原 drain 仅作降级兜底。
+// 零轮询事件直推主通道：Root 原生 window.vuplex.postMessage('3\x1EToolTable\x1ECQ_CMD\x1E...')；原 drain 仅作降级兜底。
 // 真实进度条：由 C# 下发的 ToolTableData 真实 makingElapsed / makingDuration 驱动 CSS 线性动画。
 (function () {
     'use strict';
@@ -41,7 +41,7 @@
         '.cq-bar{height:4px;border-radius:2px;background:rgba(0,0,0,.52);margin-top:6px;overflow:hidden;display:none}.cq-task.making .cq-bar{display:block}',
         '.cq-bar i{display:block;height:100%;width:0%;background:linear-gradient(90deg,#b8830a,#FFC107);border-radius:2px;will-change:width}',
         '.cq-subnote{font-size:10.5px;margin-top:3px;color:#9d9da8}',
-        '.cq-note{font-size:11px;margin-top:4px;color:#b7a6ff;display:none}.cq-note.on{display:block}.cq-task.blocked .cq-note.blk{display:block;color:#f0a0a0}',
+        '.cq-note{font-size:11px;margin-top:4px;color:#b7a6ff;display:none}.cq-note.on{display:block}.cq-task.blocked .cq-note.blk.has{display:block;color:#f0a0a0}',
         '.cq-drawer{padding:9px 14px 12px;border-top:1px solid rgba(255,255,255,.08);font-size:11px;color:#999}',
         '.cq-drawer .r{display:flex;justify-content:space-between;margin-bottom:4px}.cq-drawer .v{color:#eee}',
         '.cq-drawer .bar{height:5px;border-radius:3px;background:rgba(0,0,0,.5);overflow:hidden}.cq-drawer .bar i{display:block;height:100%;background:linear-gradient(90deg,#b8830a,#FFC107);transition:width .3s}'
@@ -49,11 +49,13 @@
 
     var CQ = {
         data: null,
+        dataAt: 0,
         structSig: '',
         progKey: '',
         seen: {},
         cmds: [],
         mountHooks: [],
+        unmountHooks: [],
         onPreview: null,
 
         ui: function () { return findToolTable() ? 2 : 1; },
@@ -63,10 +65,18 @@
             CQ.cmds.length = 0;
             return out;
         },
+        postProto: function (msgType, obj) {
+            try {
+                if (window.vuplex && window.vuplex.postMessage) {
+                    window.vuplex.postMessage('3\x1EToolTable\x1E' + msgType + '\x1E' + JSON.stringify(obj || {}));
+                    return true;
+                }
+            } catch (e) { }
+            return false;
+        },
         sendCmd: function (win, obj) {
-            if (window.__CQ_BRIDGE__ && win && win.core && win.core.UnitySendEvent) {
-                try { win.core.UnitySendEvent('CQ_CMD', obj); return; } catch (e) { }
-            }
+            void win;
+            if (window.__CQ_BRIDGE__ && CQ.postProto('CQ_CMD', obj)) return;
             CQ.cmds.push(obj);
         },
         findToolTable: findToolTable,
@@ -76,7 +86,7 @@
             try { CQ.onPreview(JSON.parse(jsonStr)); } catch (e) { }
         },
         setData: function (jsonStr) {
-            try { CQ.data = JSON.parse(jsonStr); } catch (e) { return; }
+            try { CQ.data = JSON.parse(jsonStr); CQ.dataAt = Date.now(); } catch (e) { return; }
             var f = findToolTable();
             if (!f) return;
             mount(f.doc, f.win);
@@ -90,6 +100,9 @@
             var fs = document.querySelectorAll('iframe');
             for (var i = 0; i < fs.length; i++) {
                 if ((fs[i].id || '') !== 'ToolTable') continue;
+                if (fs[i].style && fs[i].style.display === 'none') continue;
+                var cs = window.getComputedStyle ? window.getComputedStyle(fs[i]) : null;
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
                 var doc = fs[i].contentDocument, win = fs[i].contentWindow;
                 if (doc && doc.getElementById('btn-craft')) return { doc: doc, win: win };
             }
@@ -103,7 +116,6 @@
         if (!doc.getElementById('cq-style')) {
             var st = doc.createElement('style'); st.id = 'cq-style'; st.textContent = CSS; doc.head.appendChild(st);
         }
-        // 移除工作台底部旧「加入队列」按钮（若存在热重载残留）
         var oldBtn = doc.getElementById('cq-enqueue');
         if (oldBtn && oldBtn.parentNode) oldBtn.parentNode.removeChild(oldBtn);
 
@@ -113,7 +125,15 @@
             hb.className = 'cq-head-btn'; hb.id = 'cq-head-btn';
             hb.innerHTML = '队列 <span class="cq-badge zero" id="cq-badge">0</span>';
             hb.addEventListener('click', function () {
-                var p = doc.getElementById('cq-panel'); if (p) p.classList.toggle('open');
+                var p = doc.getElementById('cq-panel');
+                if (!p) return;
+                var nowOpen = p.classList.toggle('open');
+                if (nowOpen && CQ.data) {
+                    // 面板从 display:none 展开时，按已流逝墙钟时间立刻重启动画防进度条卡满 100%
+                    CQ.progKey = '';
+                    var list = doc.getElementById('cq-list');
+                    if (list) syncMakingProgress(list, CQ.data.tasks || [], CQ.data);
+                }
             });
             section.appendChild(hb);
         }
@@ -132,6 +152,18 @@
         for (var i = 0; i < CQ.mountHooks.length; i++) {
             try { CQ.mountHooks[i](doc, win); } catch (e) { }
         }
+    }
+
+    function statusTextOf(t) {
+        return t.status === 'making' ? '制作中…'
+            : t.status === 'blocked' ? '已挂起'
+            : t.waitingDep ? '等待前置恢复'
+            : t.status === 'done' ? '完成' : '排队中';
+    }
+
+    function blockTextOf(t) {
+        if (!t.reason) return '';
+        return t.reason + (t.reason.indexOf('制作台') >= 0 ? '' : (t.reason.indexOf('空格') >= 0 ? '——腾出空格后自动继续' : '——补料后自动继续'));
     }
 
     function render(doc, win) {
@@ -157,11 +189,8 @@
             return;
         }
 
-        // 结构签名不含 left：同一任务连续做多件时原地更新件数与真实进度条，不销毁重建防闪屏
-        var sSig = tasks.map(function (t) {
-            return t.id + ':' + (t.batchId || 0) + ':' + t.status + ':' + (t.waitingDep ? 1 : 0) + ':' + (t.reason || '');
-        }).join('|');
-
+        // 骨架签名只含 id 与 batchId：同队列结构下状态/件数变化一律原地增量更新，零 innerHTML 重建与闪屏
+        var sSig = tasks.map(function (t) { return t.id + ':' + (t.batchId || 0); }).join('|');
         if (sSig !== CQ.structSig) {
             CQ.structSig = sSig;
             CQ.progKey = '';
@@ -170,10 +199,18 @@
         } else {
             for (var i = 0; i < tasks.length; i++) {
                 var t = tasks[i];
-                var cntEl = list.querySelector('.cq-task[data-id="' + t.id + '"] .cq-cnt');
-                if (cntEl) {
-                    var idx = t.total - t.left + (t.status === 'done' ? 0 : 1);
-                    cntEl.textContent = idx + ' / ' + t.total;
+                var card = list.querySelector('.cq-task[data-id="' + t.id + '"]');
+                if (!card) continue;
+                card.className = 'cq-task' + (t.status === 'making' ? ' making' : t.status === 'blocked' ? ' blocked' : t.waitingDep ? ' waiting-dep' : '');
+                var cntEl = card.querySelector('.cq-cnt');
+                if (cntEl) cntEl.textContent = (t.total - t.left + (t.status === 'done' ? 0 : 1)) + ' / ' + t.total;
+                var stEl = card.querySelector('.cq-stt .s');
+                if (stEl) stEl.textContent = statusTextOf(t);
+                var blkEl = card.querySelector('.cq-note.blk');
+                if (blkEl) {
+                    var bt = blockTextOf(t);
+                    blkEl.textContent = bt;
+                    blkEl.classList.toggle('has', !!bt);
                 }
             }
         }
@@ -210,18 +247,14 @@
         var cls = t.status === 'making' ? ' making' : t.status === 'blocked' ? ' blocked' : t.waitingDep ? ' waiting-dep' : '';
         var enter = CQ.seen[t.id] ? '' : ' enter'; CQ.seen[t.id] = 1;
         var idx = t.total - t.left + (t.status === 'done' ? 0 : 1);
-        var sTxt = t.status === 'making' ? '制作中…'
-            : t.status === 'blocked' ? '已挂起'
-            : t.waitingDep ? '等待前置恢复'
-            : t.status === 'done' ? '完成' : '排队中';
         var sub = t.sub && t.forName ? '<div class="cq-subnote">用于：' + esc(t.forName) + '</div>' : '';
         var note = t.furniture ? '<div class="cq-note on">家具成品将送玄关</div>' : '';
-        var blk = t.reason ? '<div class="cq-note blk">' + esc(t.reason) +
-            (t.reason.indexOf('制作台') >= 0 ? '' : (t.reason.indexOf('空格') >= 0 ? '——腾出空格后自动继续' : '——补料后自动继续')) + '</div>' : '';
+        var bt = blockTextOf(t);
+        var blk = '<div class="cq-note blk' + (bt ? ' has' : '') + '">' + esc(bt) + '</div>';
         return '<div class="cq-task' + cls + enter + '" data-id="' + t.id + '">' +
             '<div class="cq-top"><span class="cq-name">' + esc(t.name) + '</span><span class="cq-cnt">' + idx + ' / ' + t.total + '</span>' +
             '<button type="button" class="cq-cancel" data-id="' + t.id + '" title="取消任务">×</button></div>' +
-            '<div class="cq-stt"><span class="cq-dot"></span><span class="s">' + sTxt + '</span></div>' +
+            '<div class="cq-stt"><span class="cq-dot"></span><span class="s">' + statusTextOf(t) + '</span></div>' +
             sub + '<div class="cq-bar"><i></i></div>' + note + blk + '</div>';
     }
 
@@ -231,6 +264,9 @@
         if (!mk) { CQ.progKey = ''; return; }
         var bar = list.querySelector('.cq-task[data-id="' + mk.id + '"] .cq-bar i');
         if (!bar) return;
+        // 面板处于 display:none 时不启动 CSS transition，留待展开瞬间按实时流逝补偿启动
+        var panel = list.closest ? list.closest('#cq-panel') : null;
+        if (panel && !panel.classList.contains('open')) return;
 
         var dur = Number(d.makingDuration) || 0;
         var elap = Number(d.makingElapsed) || 0;
@@ -239,7 +275,6 @@
         CQ.progKey = key;
 
         if (dur < 0) {
-            // 游戏暂停：停在精确比例，不继续滑动
             var pausePct = Math.max(0, Math.min(100, elap * 100));
             bar.style.transition = 'none';
             bar.style.width = pausePct.toFixed(1) + '%';
@@ -250,8 +285,10 @@
             bar.style.width = '0%';
             return;
         }
-        var pct = Math.max(0, Math.min(100, elap / dur * 100));
-        var rem = Math.max(0.05, dur - elap);
+        var drift = CQ.dataAt > 0 ? Math.max(0, (Date.now() - CQ.dataAt) / 1000) : 0;
+        var elapNow = Math.min(dur, elap + drift);
+        var pct = Math.max(0, Math.min(100, elapNow / dur * 100));
+        var rem = Math.max(0.05, dur - elapNow);
         bar.style.transition = 'none';
         bar.style.width = pct.toFixed(1) + '%';
         void bar.offsetWidth;
@@ -278,10 +315,13 @@
 
     function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
 
-    // 轻量 500ms 自愈：仅处理 iframe 被游戏关闭重开后的 DOM 补挂（零假进度操作）
+    // 轻量 500ms 自愈：处理 iframe 重开补挂，以及 iframe 外部关闭时释放弹窗与热键锁
     setInterval(function () {
         var f = findToolTable();
-        if (!f) return;
+        if (!f) {
+            for (var i = 0; i < CQ.unmountHooks.length; i++) { try { CQ.unmountHooks[i](); } catch (e) { } }
+            return;
+        }
         if (!f.doc.getElementById('cq-head-btn')) {
             CQ.structSig = ''; CQ.progKey = '';
             mount(f.doc, f.win);

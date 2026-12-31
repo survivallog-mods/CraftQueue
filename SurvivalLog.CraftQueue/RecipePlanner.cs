@@ -364,8 +364,15 @@ internal static class RecipePlanner
         var sb = new StringBuilder(s.Length);
         foreach (var c in s)
         {
-            if (c == '"' || c == '\\') sb.Append('\\');
-            sb.Append(c);
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(c); break;
+            }
         }
         return sb.ToString();
     }

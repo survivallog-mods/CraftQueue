@@ -63,13 +63,14 @@ internal static class RecipePlanCore
             return result;
         }
 
-        var avail = new Dictionary<int, int>();
+        var stockAvail = new Dictionary<int, int>();
         if (freeStock != null)
         {
             foreach (var kv in freeStock)
-                if (kv.Value > 0) avail[kv.Key] = kv.Value;
+                if (kv.Value > 0) stockAvail[kv.Key] = kv.Value;
         }
 
+        var craftedLeftover = new Dictionary<int, int>();
         var usedFromStock = new Dictionary<int, int>();
         var plannedCrafts = new Dictionary<int, int>();
         var nodeByRecipeId = new Dictionary<int, RecipeNode> { [root.RecipeId] = root };
@@ -80,14 +81,23 @@ internal static class RecipePlanCore
         void ConsumeOrCraft(int itemId, int need)
         {
             if (need <= 0) return;
-            int have = avail.TryGetValue(itemId, out var h) ? h : 0;
-            int use = Math.Min(have, need);
-            if (use > 0)
+            int rem = need;
+            // 优先消耗本批多产子配方的余量（不计入仓库已有库存抵扣）
+            if (craftedLeftover.TryGetValue(itemId, out var lo) && lo > 0)
             {
-                avail[itemId] = have - use;
-                usedFromStock[itemId] = (usedFromStock.TryGetValue(itemId, out var u) ? u : 0) + use;
+                int useLo = Math.Min(lo, rem);
+                craftedLeftover[itemId] = lo - useLo;
+                rem -= useLo;
             }
-            int shortfall = need - use;
+            int have = stockAvail.TryGetValue(itemId, out var h) ? h : 0;
+            int useStock = Math.Min(have, rem);
+            if (useStock > 0)
+            {
+                stockAvail[itemId] = have - useStock;
+                usedFromStock[itemId] = (usedFromStock.TryGetValue(itemId, out var u) ? u : 0) + useStock;
+                rem -= useStock;
+            }
+            int shortfall = rem;
 
             RecipeNode sub = null;
             bool hasSub = byProductId != null && !visiting.Contains(itemId) && byProductId.TryGetValue(itemId, out sub) && sub != null;
@@ -111,7 +121,7 @@ internal static class RecipePlanCore
             int crafts = (shortfall + yield - 1) / yield;
             int leftover = crafts * yield - shortfall;
             if (leftover > 0)
-                avail[itemId] = (avail.TryGetValue(itemId, out var cur) ? cur : 0) + leftover;
+                craftedLeftover[itemId] = (craftedLeftover.TryGetValue(itemId, out var cur) ? cur : 0) + leftover;
 
             nodeByRecipeId[sub.RecipeId] = sub;
             if (!plannedCrafts.ContainsKey(sub.RecipeId)) orderHint.Add(sub.RecipeId);

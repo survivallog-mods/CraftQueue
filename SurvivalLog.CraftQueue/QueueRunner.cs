@@ -53,19 +53,23 @@ internal static class QueueRunner
                     var st = WorkbenchOps.TTM().GetToolTableState(_busyFurnId);
                     if (st == HandMadeState.Making)
                     {
+                        _everMaking = true;
                         SyncLiveMakingProgress();
                     }
                     else if (st != HandMadeState.Idle)
                     {
                         Poll();
-                        QueueUi.PushSnapshotNow();
+                        // 若同一任务仍有剩余件且马上 0.15s 后衔接下一件，不急推瞬态 queued 快照防进度条闪跳
+                        if (busy.Left <= 0 || busy.Status != TaskStatus.Queued)
+                            QueueUi.PushSnapshotNow();
                         return;
                     }
                 }
             }
             catch { }
         }
-        else if (!QueueState.StaminaPaused && now >= _resumeAt && HasDispatchableQueued())
+        else if (_worldRef != null && ReferenceEquals(WorkbenchOps.World(), _worldRef) &&
+                 !QueueState.StaminaPaused && now >= _resumeAt && HasDispatchableQueued())
         {
             // 件间极短错峰到达后立刻派发下一件（不等 0.5s 轮询门闩），保证连续制作无缝衔接
             _nextPoll = now + 0.5f;
