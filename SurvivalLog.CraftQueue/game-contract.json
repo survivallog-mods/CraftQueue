@@ -1,0 +1,33 @@
+{
+  "contractSpec": 1,
+  "verifiedGamekb": "",
+  "hooks": [
+    { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_RecipeClick", "member": "SendAction", "kind": "harmony", "sig": "(string)", "static": true, "why": "Prefix 拦截前台点配方取料防动用队列预占" },
+    { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_CraftAgain", "member": "SendAction", "kind": "harmony", "sig": "()", "static": true, "why": "Prefix 拦截再造一次防动用队列预占" }
+  ],
+  "events": [
+    { "kind": "redux", "name": "Ac_PopText_AddPopText" },
+    { "kind": "redux", "name": "Ac_ToolTable_CraftAgain" },
+    { "kind": "redux", "name": "Ac_ToolTable_RecipeClick" }
+  ],
+  "tables": [
+    { "table": "Config_Furniture", "cols": ["BagId"] },
+    { "table": "Config_Item", "accessor": "Get_Config_Item", "cols": ["ItemName", "ItemName_Local"] },
+    { "table": "Config_ProductionList", "cols": ["ID", "MaterialList", "ProductID"] }
+  ],
+  "enums": [
+    { "type": "GameCore.HotUpdate.HandMadeState", "used": [0, 1, 2, 3], "watchNew": true, "why": "轮询并直写复位 Idle/Making/WaitingReceive/NoReceive 状态机" },
+    { "type": "GameCore.HotUpdate.AttrName", "used": [103], "why": "MaxStamina=103 读取精力上限" }
+  ],
+  "webui": {
+    "pages": [
+      { "dir": "ToolTable", "mode": "inject", "anchors": ["id=\"btn-craft\"", "id=\"qty-input\"", "id=\"qty-row\"", ".craft-controls", ".workbench-section", "RECIPE_CLICK", "UnitySendEvent"], "risk": "挂载加入队列按钮与队列面板，包装 core.UnitySendEvent 捕获 RECIPE_CLICK" }
+    ]
+  },
+  "chains": [
+    "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 预占料冲突拦截",
+    "ToolTableManager.StartProduction -> GetToolTableState -> HandMadeState -> UnpackPackagesToEntrance",
+    "QueueRunner.NeutralizePauseTick -> BattleLogicWorld.IsPause/_lastPauseStack -> OnResume",
+    "State_Web_ToolTable.IsCrafting/ResultShow -> QueueUi.OnOfficialPopupSwitch -> 写回 HandMadeState.Idle"
+  ]
+}
