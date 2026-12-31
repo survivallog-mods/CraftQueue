@@ -27,7 +27,7 @@
   "chains": [
     "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 预占料冲突拦截",
     "ToolTableManager.StartProduction -> GetToolTableState -> HandMadeState -> UnpackPackagesToEntrance",
-    "QueueRunner.NeutralizePauseTick -> BattleLogicWorld.IsPause/_lastPauseStack -> OnResume",
+    "QueueRunner.NeutralizePauseTick -> BattleLogicWorld.IsPause/_lastPauseCaller(\"TryCreateItem\") -> OnResume",
     "State_Web_ToolTable.IsCrafting/ResultShow -> QueueUi.OnOfficialPopupSwitch -> 写回 HandMadeState.Idle"
   ]
 }

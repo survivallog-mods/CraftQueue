@@ -82,6 +82,7 @@
 - 取消 Dispatched：`ForceEndProduction` + 直写复位；料留抽屉（预占解除）。
 - 只认自己派发的 `_busyFurnId`——官方/前台任务与读档恢复的 Making 不被队列收尾。
 - 已知简化（ledger）：抽屉容量 v1 固定 120（最小档保守）；`ItemData.InstanceId` 跨包不变。
+- 暂停抵消（2026-12-30_27783103 适配）：官方移除 `_lastPauseStack` 改为 `[CallerMemberName]` `_lastPauseCaller`，全游戏反汇编实证仅 `ToolTableManager.TryCreateItem` 传入 `"TryCreateItem"`，据此同帧抵消后台完成冻结。
 | CraftGate.cs | 前台取料拦截（RecipeClick 入口，手动 Harmony prefix） |
 
 ### CraftGate 细节

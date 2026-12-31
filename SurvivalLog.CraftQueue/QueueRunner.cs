@@ -116,8 +116,7 @@ internal static class QueueRunner
             var w = World();
             if (w == null || !w.IsPause) return;
             if (UnityEngine.Time.unscaledTime - _lastQueueActivityAt > 2f) return;   // 队列不活跃不碰
-            var stack = w._lastPauseStack;
-            if (stack == null || !stack.Contains("ToolTableManager")) return;        // 只认制作完成源
+            if (w._lastPauseCaller != "TryCreateItem") return;                       // 只认 ToolTableManager.TryCreateItem 制作完成源
             var st = QueueUi.ToolTableStatePublic();
             var furn = st?.CurrentFurnitureId ?? 0;
             var cur = HandMadeState.Idle;
