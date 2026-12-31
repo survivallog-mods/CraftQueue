@@ -1,6 +1,6 @@
-// CraftQueue 队列面板（注入 Root 主文档，跨 iframe#ToolTable 挂 DOM）。
-// 视觉 token 与渲染纪律对齐原型 design-proto/queue-panel.html（签名 diff 防闪烁）。
-// 事件通道：官方 CRAFT 事件多带 cqEnqueue/cqCancel 标记 → C# QueueUi.HandleCraft 包装层。
+// CraftQueue 队列面板核心（注入 Root 主文档，跨 iframe#ToolTable 挂 DOM）。
+// 零轮询事件直推主通道：win.core.UnitySendEvent('CQ_CMD', payload)；原 drain 仅作降级兜底。
+// 真实进度条：由 C# 下发的 ToolTableData 真实 makingElapsed / makingDuration 驱动 CSS 线性动画。
 (function () {
     'use strict';
     if (window.__CQ__) return;
@@ -10,9 +10,7 @@
         '.cq-head-btn:hover{background:rgba(255,193,7,.12);border-color:#FFC107;box-shadow:0 0 10px rgba(255,193,7,.28)}',
         '.cq-badge{min-width:16px;height:16px;border-radius:8px;padding:0 4px;background:#FFC107;color:#241a02;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}',
         '.cq-badge.zero{background:rgba(255,193,7,.15);color:#FFC107}',
-        '.cq-enqueue{color:#FFC107;border-color:rgba(255,193,7,.5);background:rgba(255,193,7,.06);font-weight:600;padding:8px 13px;font-size:12.5px;flex:none;white-space:nowrap;visibility:visible}',
-        '.cq-enqueue:hover{background:rgba(255,193,7,.14);border-color:#FFC107;color:#ffd75e}',
-        '.cq-panel{position:fixed;right:14px;top:50%;transform:translateY(-50%);width:290px;max-height:76vh;z-index:60;background:linear-gradient(168deg,rgba(34,34,36,.96),rgba(20,20,22,.97));border:1px solid rgba(255,193,7,.35);border-radius:14px;box-shadow:0 16px 50px rgba(0,0,0,.65);display:none;flex-direction:column;overflow:hidden;font-family:"Microsoft YaHei",sans-serif}',
+        '.cq-panel{position:fixed;right:14px;top:50%;transform:translateY(-50%);width:302px;max-height:78vh;z-index:60;background:linear-gradient(168deg,rgba(34,34,36,.97),rgba(20,20,22,.98));border:1px solid rgba(255,193,7,.36);border-radius:14px;box-shadow:0 16px 50px rgba(0,0,0,.65);display:none;flex-direction:column;overflow:hidden;font-family:"Microsoft YaHei",sans-serif}',
         '.cq-panel.open{display:flex}',
         '.cq-ph{display:flex;align-items:center;gap:8px;padding:12px 14px 10px;border-bottom:1px solid rgba(255,255,255,.1);color:#eee;font-size:15px;font-weight:700;letter-spacing:1px}',
         '.cq-x{margin-left:auto;background:none;border:none;color:#999;font-size:18px;cursor:pointer;line-height:1;padding:2px 6px;border-radius:5px}',
@@ -23,19 +21,26 @@
         '.cq-pause{display:none;align-items:center;gap:8px;margin:8px 14px 0;padding:7px 10px;border:1px solid rgba(224,93,93,.45);background:rgba(224,93,93,.1);border-radius:8px;font-size:12px;color:#f0a0a0}',
         '.cq-pause.show{display:flex}',
         '.cq-list{flex:1;overflow-y:auto;padding:8px 10px 12px;display:flex;flex-direction:column;gap:7px}',
-        '.cq-empty{color:#999;font-size:12px;text-align:center;padding:28px 0;line-height:1.8}',
+        '.cq-empty{color:#999;font-size:12px;text-align:center;padding:28px 8px;line-height:1.8}',
+        '.cq-batch-box{border:1px solid rgba(255,193,7,.24);background:rgba(255,193,7,.03);border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:6px}',
+        '.cq-batch-head{display:flex;align-items:center;gap:6px;padding:2px 4px 5px;border-bottom:1px dashed rgba(255,255,255,.09);font-size:11.5px;color:#e8cfa0}',
+        '.cq-batch-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}',
+        '.cq-batch-cancel{flex:none;background:rgba(224,93,93,.1);border:1px solid rgba(224,93,93,.42);color:#f3a6a6;font-size:11px;padding:2px 7px;border-radius:5px;cursor:pointer;font-family:inherit}',
+        '.cq-batch-cancel:hover{background:rgba(224,93,93,.22);color:#fff;border-color:#e05d5d}',
         '.cq-task{background:linear-gradient(180deg,#131316,#1d1d20);border:1px solid rgba(255,255,255,.13);border-radius:9px;padding:8px 10px 8px 12px}',
-        '.cq-task.enter{animation:cqIn .25s ease-out}@keyframes cqIn{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}',
-        '.cq-task.making{border-color:rgba(255,193,7,.4)}',
+        '.cq-task.enter{animation:cqIn .22s ease-out}@keyframes cqIn{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:none}}',
+        '.cq-task.making{border-color:rgba(255,193,7,.45)}',
         '.cq-task.blocked{border-color:rgba(224,93,93,.55);background:rgba(224,93,93,.06)}',
-        '.cq-top{display:flex;align-items:center;gap:8px}.cq-name{font-size:13px;font-weight:600;color:#eee}.cq-cnt{font-size:11px;color:#999}',
+        '.cq-task.waiting-dep{border-color:rgba(242,183,73,.34)}',
+        '.cq-top{display:flex;align-items:center;gap:8px}.cq-name{font-size:13px;font-weight:600;color:#eee}.cq-cnt{font-size:11px;color:#999;font-variant-numeric:tabular-nums}',
         '.cq-cancel{margin-left:auto;background:none;border:none;color:#999;cursor:pointer;font-size:15px;line-height:1;padding:2px 5px;border-radius:4px}',
         '.cq-cancel:hover{color:#e05d5d;background:rgba(224,93,93,.12)}',
         '.cq-stt{display:flex;align-items:center;gap:6px;margin-top:5px;font-size:11px;color:#999}',
-        '.cq-dot{width:7px;height:7px;border-radius:50%;background:#999}.cq-task.making .cq-dot{background:#FFC107;box-shadow:0 0 6px #FFC107;animation:cqPulse 1s infinite}.cq-task.blocked .cq-dot{background:#e05d5d}@keyframes cqPulse{50%{opacity:.35}}',
-        '.cq-task.making .cq-stt .s{color:#FFC107}.cq-task.blocked .cq-stt .s{color:#f0a0a0}',
-        '.cq-bar{height:4px;border-radius:2px;background:rgba(0,0,0,.5);margin-top:6px;overflow:hidden;display:none}.cq-task.making .cq-bar{display:block}',
-        '.cq-bar i{display:block;height:100%;background:linear-gradient(90deg,#b8830a,#FFC107);border-radius:2px;transition:width .4s}',
+        '.cq-dot{width:7px;height:7px;border-radius:50%;background:#999}.cq-task.making .cq-dot{background:#FFC107;box-shadow:0 0 6px #FFC107;animation:cqPulse 1s infinite}.cq-task.blocked .cq-dot{background:#e05d5d}.cq-task.waiting-dep .cq-dot{background:#f2b749}@keyframes cqPulse{50%{opacity:.35}}',
+        '.cq-task.making .cq-stt .s{color:#FFC107}.cq-task.blocked .cq-stt .s{color:#f0a0a0}.cq-task.waiting-dep .cq-stt .s{color:#f6d38b}',
+        '.cq-bar{height:4px;border-radius:2px;background:rgba(0,0,0,.52);margin-top:6px;overflow:hidden;display:none}.cq-task.making .cq-bar{display:block}',
+        '.cq-bar i{display:block;height:100%;width:0%;background:linear-gradient(90deg,#b8830a,#FFC107);border-radius:2px;will-change:width}',
+        '.cq-subnote{font-size:10.5px;margin-top:3px;color:#9d9da8}',
         '.cq-note{font-size:11px;margin-top:4px;color:#b7a6ff;display:none}.cq-note.on{display:block}.cq-task.blocked .cq-note.blk{display:block;color:#f0a0a0}',
         '.cq-drawer{padding:9px 14px 12px;border-top:1px solid rgba(255,255,255,.08);font-size:11px;color:#999}',
         '.cq-drawer .r{display:flex;justify-content:space-between;margin-bottom:4px}.cq-drawer .v{color:#eee}',
@@ -43,10 +48,14 @@
     ].join('');
 
     var CQ = {
-        data: null, sig: '', seen: {}, mounted: null, cssDone: false, cmds: [],
+        data: null,
+        structSig: '',
+        progKey: '',
+        seen: {},
+        cmds: [],
+        mountHooks: [],
+        onPreview: null,
 
-        // C# 每周期调用取走命令队列（返回值经 ExecuteJavaScript 回调回传——CE RailCommands 同款通道）
-        // 探活分级（C# 据此跳过界面关闭期的 setData 推送）：2=工作台 iframe 可见，1=仅注入存活
         ui: function () { return findToolTable() ? 2 : 1; },
         drain: function () {
             if (!CQ.cmds.length) return '';
@@ -54,35 +63,27 @@
             CQ.cmds.length = 0;
             return out;
         },
-
-        lastKey: '',
+        sendCmd: function (win, obj) {
+            if (window.__CQ_BRIDGE__ && win && win.core && win.core.UnitySendEvent) {
+                try { win.core.UnitySendEvent('CQ_CMD', obj); return; } catch (e) { }
+            }
+            CQ.cmds.push(obj);
+        },
+        findToolTable: findToolTable,
+        esc: esc,
+        setPreview: function (jsonStr) {
+            if (!CQ.onPreview) return;
+            try { CQ.onPreview(JSON.parse(jsonStr)); } catch (e) { }
+        },
         setData: function (jsonStr) {
             try { CQ.data = JSON.parse(jsonStr); } catch (e) { return; }
             var f = findToolTable();
-            if (!f) return;                    // 界面未开：缓存，iframe 出现时 render
+            if (!f) return;
             mount(f.doc, f.win);
-            hookSend(f.win);                   // iframe core 可能重建，每次都试挂（幂等）
-            render(f.doc);
+            render(f.doc, f.win);
         }
     };
     window.__CQ__ = CQ;
-
-    // 配方选中捕获：包装官方 UnitySendEvent，记录 RECIPE_CLICK 的 recipeKey（页面内可靠，
-    // C# 侧 Harmony prefix 在 native 调用链未触发——实机诊断实证）
-    function hookSend(win) {
-        try {
-            if (!win || !win.core || !win.core.UnitySendEvent || win.core.UnitySendEvent.__cq) return;
-            var orig = win.core.UnitySendEvent;
-            var wrapped = function (type, payload) {
-                try {
-                    if (type === 'RECIPE_CLICK' && payload && payload.recipeKey) CQ.lastKey = payload.recipeKey;
-                } catch (e) { }
-                return orig.call(win.core, type, payload);
-            };
-            wrapped.__cq = 1;
-            win.core.UnitySendEvent = wrapped;
-        } catch (e) { }
-    }
 
     function findToolTable() {
         try {
@@ -97,29 +98,18 @@
     }
 
     function mount(doc, win) {
-        var controls = doc.querySelector('.craft-controls');   // 终审 C1：官方是 class 非 id
         var h2 = doc.querySelector('.workbench-section > h2');
-        if (!controls || !h2) return;
-        if (!doc.getElementById('cq-style')) {                        // 终审 I10：按元素存在性（iframe 重建后重注）
+        if (!h2) return;
+        if (!doc.getElementById('cq-style')) {
             var st = doc.createElement('style'); st.id = 'cq-style'; st.textContent = CSS; doc.head.appendChild(st);
         }
-        // 加入队列挂数量行尾（craft-controls 官方已有 清空/制造/能耗标签，第 4 键实测挤压变形）
-        var qtyRow = doc.getElementById('qty-row');
-        if (qtyRow && !doc.getElementById('cq-enqueue')) {
-            var btn = doc.createElement('button');
-            btn.className = 'btn cq-enqueue'; btn.id = 'cq-enqueue'; btn.textContent = '加入队列';
-            btn.addEventListener('click', function () {
-                var qty = 1;
-                try { qty = parseInt(doc.getElementById('qty-input').value, 10) || 1; } catch (e) { }
-                // key=最近点选的配方（hookSend 捕获）——C# 侧台面无料时按配方直取，入队不依赖摆料
-                CQ.cmds.push({ op: 'enqueue', qty: qty, key: CQ.lastKey || '' });
-            });
-            qtyRow.appendChild(btn);
-        }
-        void controls;
-        var section = h2.parentNode;                     // .workbench-section（position:relative）
+        // 移除工作台底部旧「加入队列」按钮（若存在热重载残留）
+        var oldBtn = doc.getElementById('cq-enqueue');
+        if (oldBtn && oldBtn.parentNode) oldBtn.parentNode.removeChild(oldBtn);
+
+        var section = h2.parentNode;
         if (!doc.getElementById('cq-head-btn')) {
-            var hb = doc.createElement('button');        // absolute 挂右上角：不动 h2（官方 > 选择器依赖结构）
+            var hb = doc.createElement('button');
             hb.className = 'cq-head-btn'; hb.id = 'cq-head-btn';
             hb.innerHTML = '队列 <span class="cq-badge zero" id="cq-badge">0</span>';
             hb.addEventListener('click', function () {
@@ -139,89 +129,163 @@
             doc.body.appendChild(p);
             doc.getElementById('cq-x').addEventListener('click', function () { p.classList.remove('open'); });
         }
+        for (var i = 0; i < CQ.mountHooks.length; i++) {
+            try { CQ.mountHooks[i](doc, win); } catch (e) { }
+        }
     }
 
-    function render(doc) {
+    function render(doc, win) {
         var d = CQ.data; if (!d) return;
-        var n = (d.tasks || []).length;
+        var tasks = d.tasks || [];
+        var n = tasks.length;
         var bd = doc.getElementById('cq-badge'), pb = doc.getElementById('cq-pbadge');
-        if (!bd) return;                        // 面板还没挂上（mount 失败）
+        if (!bd) return;
         bd.textContent = n; bd.className = 'cq-badge' + (n ? '' : ' zero');
         pb.textContent = n; pb.className = 'cq-badge' + (n ? '' : ' zero');
         doc.getElementById('cq-stv').textContent = d.stamina + ' / ' + d.staminaMax + '（还能做 ' + (d.canMake || 0) + ' 件）';
-        doc.getElementById('cq-stf').style.width = (d.staminaMax > 0 ? d.stamina / d.staminaMax * 100 : 0) + '%';
+        doc.getElementById('cq-stf').style.width = (d.staminaMax > 0 ? Math.min(100, d.stamina / d.staminaMax * 100) : 0) + '%';
         doc.getElementById('cq-pause').classList.toggle('show', !!d.paused);
         doc.getElementById('cq-dv').textContent = d.drawerUsed + ' / ' + d.drawerCap + ' 格';
-        doc.getElementById('cq-df').style.width = (d.drawerCap > 0 ? d.drawerUsed / d.drawerCap * 100 : 0) + '%';
+        doc.getElementById('cq-df').style.width = (d.drawerCap > 0 ? Math.min(100, d.drawerUsed / d.drawerCap * 100) : 0) + '%';
 
-        var sig = (d.tasks || []).map(function (t) { return t.id + ':' + t.status + ':' + t.left; }).join('|');
         var list = doc.getElementById('cq-list');
         if (!n) {
-            if (CQ.sig !== 'empty') { CQ.sig = 'empty'; CQ.seen = {}; list.innerHTML = '<div class="cq-empty">队列为空<br>选配方点「加入队列」，可随时关闭界面</div>'; }
+            if (CQ.structSig !== 'empty') {
+                CQ.structSig = 'empty'; CQ.progKey = ''; CQ.seen = {};
+                list.innerHTML = '<div class="cq-empty">队列为空<br>点击右侧配方名旁小图标加入队列，可随时关闭界面</div>';
+            }
             return;
         }
-        if (sig !== CQ.sig) {
-            CQ.sig = sig;
-            var sorted = (d.tasks || []).slice().sort(function (a, b) {   // making/blocked 置顶，余按加入序
-                var r = function (s) { return s === 'making' ? 0 : s === 'blocked' ? 1 : 2; };
-                return r(a.status) - r(b.status);
-            });
-            list.innerHTML = sorted.map(function (t) {
-                var cls = t.status === 'making' ? ' making' : t.status === 'blocked' ? ' blocked' : t.status === 'done' ? '' : '';
-                var enter = CQ.seen[t.id] ? '' : ' enter'; CQ.seen[t.id] = 1;
-                var idx = t.total - t.left + (t.status === 'done' ? 0 : 1);
-                var sTxt = { queued: '排队中', making: '制作中…', blocked: '已挂起', done: '完成' }[t.status] || '';
-                var note = t.furniture ? '<div class="cq-note on">家具成品将送玄关</div>' : '';
-                var blk = t.reason ? '<div class="cq-note blk">' + esc(t.reason) + (t.reason.indexOf('制作台') >= 0 ? '' : (t.reason.indexOf('空格') >= 0 ? '——腾出空格后自动继续' : '——补料后自动继续')) + '</div>' : '';
-                return '<div class="cq-task' + cls + enter + '" data-id="' + t.id + '">' +
-                    '<div class="cq-top"><span class="cq-name">' + esc(t.name) + '</span><span class="cq-cnt">' + idx + ' / ' + t.total + '</span>' +
-                    '<button class="cq-cancel" data-id="' + t.id + '" title="取消任务">×</button></div>' +
-                    '<div class="cq-stt"><span class="cq-dot"></span><span class="s">' + sTxt + '</span></div>' +
-                    '<div class="cq-bar"><i style="width:0"></i></div>' + note + blk + '</div>';
-            }).join('');
-            bindCancel(doc);
+
+        // 结构签名不含 left：同一任务连续做多件时原地更新件数与真实进度条，不销毁重建防闪屏
+        var sSig = tasks.map(function (t) {
+            return t.id + ':' + (t.batchId || 0) + ':' + t.status + ':' + (t.waitingDep ? 1 : 0) + ':' + (t.reason || '');
+        }).join('|');
+
+        if (sSig !== CQ.structSig) {
+            CQ.structSig = sSig;
+            CQ.progKey = '';
+            list.innerHTML = buildTaskListHtml(tasks);
+            bindCancelActions(doc, win);
         } else {
-            // 轻量：制作中任务的进度条本地推进（C# 只推结构签名）
-            var mk = (d.tasks || []).filter(function (t) { return t.status === 'making'; })[0];
-            if (mk) {
-                var el = list.querySelector('.cq-task[data-id="' + mk.id + '"] .cq-bar i');
-                if (el) { var w = Math.min(100, (parseFloat(el.style.width) || 0) + 3); el.style.width = w + '%'; }
+            for (var i = 0; i < tasks.length; i++) {
+                var t = tasks[i];
+                var cntEl = list.querySelector('.cq-task[data-id="' + t.id + '"] .cq-cnt');
+                if (cntEl) {
+                    var idx = t.total - t.left + (t.status === 'done' ? 0 : 1);
+                    cntEl.textContent = idx + ' / ' + t.total;
+                }
             }
+        }
+        syncMakingProgress(list, tasks, d);
+    }
+
+    function buildTaskListHtml(tasks) {
+        var groups = [];
+        for (var i = 0; i < tasks.length; i++) {
+            var t = tasks[i];
+            var last = groups.length ? groups[groups.length - 1] : null;
+            if (t.batchId > 0 && last && last.batchId === t.batchId) last.items.push(t);
+            else groups.push({ batchId: t.batchId || 0, forName: t.forName || t.name, items: [t] });
+        }
+
+        var out = [];
+        for (var gi = 0; gi < groups.length; gi++) {
+            var g = groups[gi];
+            var cards = g.items.map(renderTaskCard).join('');
+            if (g.batchId > 0 && g.items.length >= 2) {
+                out.push('<div class="cq-batch-box">' +
+                    '<div class="cq-batch-head">' +
+                    '<span class="cq-batch-title">目标：' + esc(g.forName) + '（' + g.items.length + ' 项）</span>' +
+                    '<button type="button" class="cq-batch-cancel" data-batch="' + g.batchId + '" title="取消整批任务">取消整批</button>' +
+                    '</div>' + cards + '</div>');
+            } else {
+                out.push(cards);
+            }
+        }
+        return out.join('');
+    }
+
+    function renderTaskCard(t) {
+        var cls = t.status === 'making' ? ' making' : t.status === 'blocked' ? ' blocked' : t.waitingDep ? ' waiting-dep' : '';
+        var enter = CQ.seen[t.id] ? '' : ' enter'; CQ.seen[t.id] = 1;
+        var idx = t.total - t.left + (t.status === 'done' ? 0 : 1);
+        var sTxt = t.status === 'making' ? '制作中…'
+            : t.status === 'blocked' ? '已挂起'
+            : t.waitingDep ? '等待前置恢复'
+            : t.status === 'done' ? '完成' : '排队中';
+        var sub = t.sub && t.forName ? '<div class="cq-subnote">用于：' + esc(t.forName) + '</div>' : '';
+        var note = t.furniture ? '<div class="cq-note on">家具成品将送玄关</div>' : '';
+        var blk = t.reason ? '<div class="cq-note blk">' + esc(t.reason) +
+            (t.reason.indexOf('制作台') >= 0 ? '' : (t.reason.indexOf('空格') >= 0 ? '——腾出空格后自动继续' : '——补料后自动继续')) + '</div>' : '';
+        return '<div class="cq-task' + cls + enter + '" data-id="' + t.id + '">' +
+            '<div class="cq-top"><span class="cq-name">' + esc(t.name) + '</span><span class="cq-cnt">' + idx + ' / ' + t.total + '</span>' +
+            '<button type="button" class="cq-cancel" data-id="' + t.id + '" title="取消任务">×</button></div>' +
+            '<div class="cq-stt"><span class="cq-dot"></span><span class="s">' + sTxt + '</span></div>' +
+            sub + '<div class="cq-bar"><i></i></div>' + note + blk + '</div>';
+    }
+
+    function syncMakingProgress(list, tasks, d) {
+        var mk = null;
+        for (var i = 0; i < tasks.length; i++) if (tasks[i].status === 'making') { mk = tasks[i]; break; }
+        if (!mk) { CQ.progKey = ''; return; }
+        var bar = list.querySelector('.cq-task[data-id="' + mk.id + '"] .cq-bar i');
+        if (!bar) return;
+
+        var dur = Number(d.makingDuration) || 0;
+        var elap = Number(d.makingElapsed) || 0;
+        var key = mk.id + ':' + mk.left + ':' + dur.toFixed(1) + ':' + (dur < 0 ? elap.toFixed(2) : '');
+        if (key === CQ.progKey) return;
+        CQ.progKey = key;
+
+        if (dur < 0) {
+            // 游戏暂停：停在精确比例，不继续滑动
+            var pausePct = Math.max(0, Math.min(100, elap * 100));
+            bar.style.transition = 'none';
+            bar.style.width = pausePct.toFixed(1) + '%';
+            return;
+        }
+        if (dur <= 0.01) {
+            bar.style.transition = 'none';
+            bar.style.width = '0%';
+            return;
+        }
+        var pct = Math.max(0, Math.min(100, elap / dur * 100));
+        var rem = Math.max(0.05, dur - elap);
+        bar.style.transition = 'none';
+        bar.style.width = pct.toFixed(1) + '%';
+        void bar.offsetWidth;
+        bar.style.transition = 'width ' + rem.toFixed(2) + 's linear';
+        bar.style.width = '100%';
+    }
+
+    function bindCancelActions(doc, win) {
+        var bs = doc.querySelectorAll('.cq-cancel');
+        for (var i = 0; i < bs.length; i++) {
+            bs[i].addEventListener('click', function (e) {
+                var id = parseInt(e.currentTarget.getAttribute('data-id'), 10) || 0;
+                if (id > 0) CQ.sendCmd(win, { op: 'cancel', id: id });
+            });
+        }
+        var bbs = doc.querySelectorAll('.cq-batch-cancel');
+        for (var j = 0; j < bbs.length; j++) {
+            bbs[j].addEventListener('click', function (e) {
+                var bid = parseInt(e.currentTarget.getAttribute('data-batch'), 10) || 0;
+                if (bid > 0) CQ.sendCmd(win, { op: 'cancelBatch', batchId: bid });
+            });
         }
     }
 
-    function bindCancel(doc) {
-        var bs = doc.querySelectorAll('.cq-cancel');
-        for (var i = 0; i < bs.length; i++)
-            bs[i].addEventListener('click', function (e) {
-                CQ.cmds.push({ op: 'cancel', id: parseInt(e.currentTarget.getAttribute('data-id'), 10) || 0 });
-            });
-    }
+    function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
 
-    function send(win, payload) {
-        try { if (win && win.core && win.core.UnitySendEvent) win.core.UnitySendEvent('CRAFT', payload); }
-        catch (e) { }
-    }
-    function winOf(doc) { try { return doc.defaultView; } catch (e) { return null; } }
-    function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
-
-    // 250ms 自愈轮询：①重开界面主动补挂（终审 I11）②making 进度本地推进（I12）
-    // ③官方成品弹窗只在 justFinished 标志时自动收（I4/I5：不与 runner 收尾赛跑、不抢官方前台弹窗）
+    // 轻量 500ms 自愈：仅处理 iframe 被游戏关闭重开后的 DOM 补挂（零假进度操作）
     setInterval(function () {
         var f = findToolTable();
         if (!f) return;
-        hookSend(f.win);   // 界面重开补挂取 key 钩（iframe 重建后 setData 未到也要能捕获 RECIPE_CLICK——审查修3）
-        // 界面重开补挂（iframe 重建后 setData 未到也要有按钮/面板——审查修2）+ making 进度本地推进
-        // iframe 重建=列表 DOM 已空但 CQ.sig 残留旧值→签名相同跳过渲染=徽章有数列表空（用户实测③）——补挂时强制失效签名
-        if (!f.doc.getElementById('cq-head-btn') && CQ.data) { CQ.sig = ''; mount(f.doc, f.win); render(f.doc); return; }
-        if (CQ.data && CQ.data.tasks) {
-            var list = f.doc.getElementById('cq-list');
-            if (list) for (var i = 0; i < CQ.data.tasks.length; i++) {
-                var t = CQ.data.tasks[i];
-                if (t.status !== 'making') continue;
-                var el = list.querySelector('.cq-task[data-id="' + t.id + '"] .cq-bar i');
-                if (el) el.style.width = Math.min(100, (parseFloat(el.style.width) || 0) + 2) + '%';
-            }
+        if (!f.doc.getElementById('cq-head-btn')) {
+            CQ.structSig = ''; CQ.progKey = '';
+            mount(f.doc, f.win);
+            if (CQ.data) render(f.doc, f.win);
         }
-    }, 250);
+    }, 500);
 })();

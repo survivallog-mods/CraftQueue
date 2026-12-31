@@ -65,5 +65,6 @@
   <ItemGroup>
     <EmbeddedResource Include="modcenter.json" />
     <EmbeddedResource Include="queueui.page.js" />
+    <EmbeddedResource Include="queueui.picker.js" />
   </ItemGroup>
 </Project>
