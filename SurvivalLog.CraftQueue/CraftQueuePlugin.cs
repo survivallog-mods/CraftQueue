@@ -53,6 +53,7 @@ public sealed class CraftQueuePlugin : BasePlugin
         go.AddComponent<QueueTicker>();
         CraftGate.Install();
         CraftConsumeGuard.Install();
+        QueueUi.InstallBridge();
 
         Log.LogInfo("[CraftQueue] ticker ready");
     }

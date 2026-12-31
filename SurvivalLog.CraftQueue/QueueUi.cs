@@ -1,43 +1,44 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using GameCore.HotUpdate;
 using GameCore.HotUpdate.ReduxUI;
+using HarmonyLib;
+using Vuplex.WebView;
 
 namespace SurvivalLog.CraftQueue;
 
 /// <summary>
-/// WebUI 注入（spec §5.7）：queueui.page.js bootstrap + 队列快照推送 + Btn_Craft 包装通道。
-///
-/// 通道取证（CabinetEverywhere RailUi 同源 + 本 mod 实机两轮定位教训）：
-/// - WebView = ReduxUISystem.Instance.GetWebUILayer().canvasWebViewPrefab.WebView（IWebView）；
-///   ExecuteJavaScript 在 Root 主文档执行；bootstrap js 自跨 iframe#ToolTable。
-/// - **单参 ExecuteJavaScript 在本机 Vuplex 组合下静默丢弃**（CE 十三批六追实证）——所有推送
-///   必须走带回调重载；回调兼作注入自证（CQ_OK/CQ_BAD 标记）。
-/// - **bootstrap 拼接必须去掉 IIFE 尾分号**：`window.__CQ__||((function(){...})();)` 括号内
-///   含分号=SyntaxError，IIFE 从未执行（实机二轮定位）。
-/// - js→C#：包装官方 Btn_Craft（State_Web_ToolTable 的 Action&lt;string&gt; 属性）：页面按钮发
-///   官方 CRAFT 事件、payload 多带 cqEnqueue/cqCancel 标记——命中=队列语义（不透传防双发），
-///   未命中=透传官方。UI 重开重建 state → 按实例引用幂等重包。
+/// WebUI 注入与事件桥接：
+/// - 主通道：Harmony Prefix 拦截 WebUILayer.OnMessageFromJS（RVA 0x459AC30，事件委托不可内联），
+///   截获 ToolTable 发出的 CQ_CMD（协议 3\x1E...\x1ECQ_CMD\x1Ejson），零轮询直达主线程消费；
+/// - 降级兜底：若桥接 Hook 异常未装上，自动回退原有 0.5s window.__CQ__.drain()；
+/// - 单参 ExecuteJavaScript 在本机 Vuplex 下静默丢弃，所有推送必须走带回调重载。
 /// </summary>
 internal static class QueueUi
 {
-    private static string _bootstrap;            // queueui.page.js 全文（EmbeddedResource 一次读）
+    private const string CmdMarker = "\x1ECQ_CMD\x1E";
+
+    private static readonly ConcurrentQueue<string> _bridgeInbox = new();
+    private static bool _bridgeInstalled;
+    private static string _bootstrap;
     private static bool _bootstrapFailed;
     private static float _nextPoll;
-    private static string _lastSig = "";         // 快照签名（变化才推）
+    private static string _lastSig = "";
     private static Il2CppSystem.Action<string> _ackCb;
     private static Il2CppSystem.Action<string> _drainCb;
     private static Il2CppSystem.Action<string> _probeCb;
-    private static bool _live;                              // js 存活（CQ_OK 确认；探针失守即重注全量）
-    private static bool _uiVisible;                         // 工作台 iframe 可见（探活分级；不可见跳过推送）
+    private static bool _live;
+    private static bool _uiVisible;
     private static int _ackCount;
 
-    // GetStateByUI 键=UI 类型（DrawerTabs 先例），非 State 类型
     internal static readonly Il2CppSystem.Type ToolTableStateType =
         Il2CppInterop.Runtime.Il2CppType.From(typeof(WebUI_ToolTable));
 
-    // 单参 ExecuteJavaScript 本机静默丢弃——回调仅作送达/自证信号（CE _pushAckCb 同款纪律）
     private static Il2CppSystem.Action<string> Ack =>
         _ackCb ??= Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
             new Action<string>(r =>
@@ -49,12 +50,75 @@ internal static class QueueUi
                 if (r == "CQ_OK") _live = true;
             }));
 
+    /// <summary>挂接 WebUILayer.OnMessageFromJS 截获 CQ_CMD，实现零轮询事件直推。</summary>
+    internal static void InstallBridge()
+    {
+        if (_bridgeInstalled) return;
+        try
+        {
+            var target = AccessTools.Method(
+                typeof(WebUILayer),
+                "OnMessageFromJS",
+                new[] { typeof(Il2CppSystem.Object), typeof(EventArgs<string>) });
+            if (target == null)
+            {
+                CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] OnMessageFromJS 未找到，命令通道自动降级为 0.5s drain");
+                return;
+            }
+            var h = new Harmony("com.local.survivallog.craftqueue.uibridge");
+            h.Patch(target, prefix: new HarmonyMethod(typeof(QueueUi), nameof(OnMessageFromJsPrefix)));
+            _bridgeInstalled = true;
+            CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 零轮询事件桥接已装上（WebUILayer.OnMessageFromJS）");
+        }
+        catch (Exception e)
+        {
+            CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 事件桥接安装异常（降级 drain）: " + e.Message);
+        }
+    }
+
+    private static bool OnMessageFromJsPrefix(Il2CppSystem.Object sender, EventArgs<string> eventArgs)
+    {
+        try
+        {
+            var raw = eventArgs?.Value;
+            if (string.IsNullOrEmpty(raw)) return true;
+            int idx = raw.IndexOf(CmdMarker, StringComparison.Ordinal);
+            if (idx < 0) return true;
+            var json = raw.Substring(idx + CmdMarker.Length);
+            if (!string.IsNullOrEmpty(json)) _bridgeInbox.Enqueue(json);
+            return false;
+        }
+        catch { return true; }
+    }
+
     internal static void FastPoll()
     {
+        // 主通道收件箱帧级消费：空时 1 次无锁判断，有点击指令时当帧主线程立刻执行（零轮询）
+        DrainBridgeInbox();
+
         if (UnityEngine.Time.unscaledTime < _nextPoll) return;
         _nextPoll = UnityEngine.Time.unscaledTime + 0.5f;
         try { Poll(); }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 轮询异常: " + e.Message); }
+    }
+
+    private static void DrainBridgeInbox()
+    {
+        bool anyMutated = false;
+        int guard = 0;
+        while (guard++ < 16 && _bridgeInbox.TryDequeue(out var json))
+        {
+            try
+            {
+                var op = ExtractStr(json, "op");
+                if (HandleSingleCommand(op, json)) anyMutated = true;
+            }
+            catch (Exception e)
+            {
+                CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 事件命令处理异常: " + e.Message);
+            }
+        }
+        if (anyMutated) PushSnapshotNow();
     }
 
     private static void Poll()
@@ -62,18 +126,17 @@ internal static class QueueUi
         var web = GetWebView();
         if (web == null) return;
         if (_bootstrap == null && !_bootstrapFailed) _bootstrap = ReadBootstrap();
-        if (_bootstrap == null) { _bootstrapFailed = true; return; }   // 失败不刷屏重试
+        if (_bootstrap == null) { _bootstrapFailed = true; return; }
 
-        // ⓪ 取走 js 命令队列（drain 返回值经回调回传——CE RailCommands 同款，不依赖官方事件路由）
-        if (_drainCb == null)
-            _drainCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
-                new Action<string>(OnDrain));
-        try { web.ExecuteJavaScript("window.__CQ__&&__CQ__.drain()", _drainCb); } catch { }
+        // 仅当事件直推桥未装上时才走 0.5s drain 降级兜底
+        if (!_bridgeInstalled)
+        {
+            if (_drainCb == null)
+                _drainCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
+                    new Action<string>(OnDrain));
+            try { web.ExecuteJavaScript("window.__CQ__&&__CQ__.drain()", _drainCb); } catch { }
+        }
 
-        // ① 注入探活制（卡顿根因修复 2026-11-19）：此前每 0.5s 重发 ~40KB bootstrap 全文，
-        // WebView2 脚本队列被持续塞爆 → 前台 HUD/界面卡顿变形 + CE 推送通道饥饿（日志实证）。
-        // 改 CE RailUi 同款纪律：存活期每轮只发几十字节探针；探活失败才发一剂全量（尾分号
-        // 必须去掉——括号内分号=SyntaxError，实机二轮定位）。
         if (_live)
         {
             if (_probeCb == null)
@@ -81,83 +144,132 @@ internal static class QueueUi
                     new Action<string>(r =>
                     {
                         if (r != "2" && r != "1") { _live = false; return; }
-                        bool visible = r == "2";                       // 工作台 iframe 可见分级（探活分级制）
+                        bool visible = r == "2";
                         if (visible != _uiVisible)
                         {
                             _uiVisible = visible;
-                            if (visible) _lastSig = "";                // 重开界面：强制补推一次（关闭期跳过的更新）
+                            if (visible) _lastSig = "";
                         }
                     }));
             try { web.ExecuteJavaScript("window.__CQ__?__CQ__.ui():0", _probeCb); } catch { _live = false; }
         }
         else
         {
+            var bridgeFlag = _bridgeInstalled ? "window.__CQ_BRIDGE__=1," : "window.__CQ_BRIDGE__=0,";
             var boot = _bootstrap.TrimEnd(';', ' ', '\r', '\n', '\t');
-            try { web.ExecuteJavaScript("(window.__CQ__||(" + boot + "),window.__CQ__?'CQ_OK':'CQ_BAD')", Ack); } catch { }
+            try { web.ExecuteJavaScript("(" + bridgeFlag + "(window.__CQ__||(" + boot + ")),window.__CQ__?'CQ_OK':'CQ_BAD')", Ack); } catch { }
         }
 
-        // ①b 弹窗/遮罩推送层拦截（唯一防线，无兜底）：订阅官方 IsCrafting/ResultShow 两个
-        // ReactiveProperty——官方写 true 的同帧回调里，若判定为队列台的制作/完成（当前台不在
-        // 玩家自己制作且非 WaitingReceive=玩家自己刚做完），立即写回 false。webui 推送是脏标记
-        // 批量机制（当帧稍后 flush），flush 时值已是 false → 前台从头到尾收不到，弹窗不渲染。
-        // 自己写回 false 会再次触发订阅（e=false）→ 自然终止，无重入。
         WatchStateProps();
 
-        // ② 快照推送：签名变化才推（含精力/可做件数/刚完成标记；制作中百分比由 js 本地补间）
-        var snap = QueueState.SnapshotJson();
-        // 签名覆盖全部任务（不只 [0]——多任务时后续任务状态变化也要触发推送：blocked 挂起/
-        // 补料恢复等，否则面板永远收不到更新），与 js 侧渲染签名同构
-        var taskSig = new System.Text.StringBuilder();
-        for (int i = 0; i < QueueState.Tasks.Count; i++)
-        {
-            var tk = QueueState.Tasks[i];
-            taskSig.Append(tk.TaskId).Append(':').Append((int)tk.Status).Append(':').Append(tk.Left).Append(';');
-        }
-        if (!_uiVisible) return;   // 工作台界面关闭：跳过 setData（微指令通道继续维持，重开时补推）
-        var sig = QueueState.Stamina.ToString("F1") + "|" + QueueState.CanMake + "|" + QueueState.StaminaPaused + "|" +
-                  QueueState.DrawerUsed + "|" + QueueState.JustFinishedTaskId + "|" + taskSig.ToString();
+        if (!_uiVisible) return;
+        var sig = BuildSnapshotSig();
         if (sig == _lastSig) return;
         _lastSig = sig;
-        QueueState.JustFinishedTaskId = 0;      // 已入快照：消费即清（下轮不再误报）
+        var snap = QueueState.SnapshotJson();
+        QueueState.JustFinishedTaskId = 0;
         web.ExecuteJavaScript("window.__CQ__&&__CQ__.setData(" + QuoteJs(snap) + ")", Ack);
     }
 
-    /// <summary>js 命令消费：[{"op":"enqueue","qty":n}] / [{"op":"cancel","id":n}]。</summary>
+    private static string BuildSnapshotSig()
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var sb = new StringBuilder(128);
+        sb.Append(QueueState.Stamina.ToString("F1", inv)).Append('|')
+          .Append(QueueState.CanMake).Append('|')
+          .Append(QueueState.StaminaPaused).Append('|')
+          .Append(QueueState.DrawerUsed).Append('|')
+          .Append(QueueState.DrawerCap).Append('|')
+          .Append(QueueState.JustFinishedTaskId).Append('|')
+          .Append(QueueState.MakingDuration.ToString("F1", inv)).Append('|');
+        for (int i = 0; i < QueueState.Tasks.Count; i++)
+        {
+            var tk = QueueState.Tasks[i];
+            sb.Append(tk.TaskId).Append(':').Append(tk.BatchId).Append(':')
+              .Append((int)tk.Status).Append(':').Append(tk.Left).Append(':')
+              .Append(QueueState.HasBlockedPredecessorInBatch(tk) ? '1' : '0').Append(';');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>降级 drain 通道命令消费。</summary>
     private static void OnDrain(string result)
     {
         try
         {
             if (string.IsNullOrEmpty(result) || result == "[]" || result == "\"\"") return;
             var cmds = ParseCommands(result);
+            bool anyMutated = false;
             foreach (var (op, seg) in cmds)
-            {
-                if (op == "enqueue")
-                {
-                    var qty = ExtractInt(seg, "qty");
-                    var key = ExtractStr(seg, "key");
-                    if (QueueRunner.Enqueue(qty <= 0 ? 1 : qty, key, out var failMsg))
-                        Ac_PopText_AddPopText.SendAction("已加入制作队列（材料留在原处，已记账）");
-                    else
-                    {
-                        CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 入队失败: " + failMsg);
-                        Ac_PopText_AddPopText.SendAction("入队失败：" + failMsg);
-                    }
-                }
-                else if (op == "cancel")
-                {
-                    var id = ExtractInt(seg, "id");
-                    if (id > 0) QueueRunner.Cancel(id, out _);
-                }
-            }
-            if (cmds.Count > 0) PushSnapshotNow();
+                if (HandleSingleCommand(op, seg)) anyMutated = true;
+            if (anyMutated) PushSnapshotNow();
         }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 命令解析异常: " + e.Message + " raw=" + result); }
     }
 
-    /// <summary>零依赖解析 drain JSON 数组（元素 {op,qty|id|key}）。粗解析容错，返回 (op, 原始段)。</summary>
-    private static System.Collections.Generic.List<(string op, string seg)> ParseCommands(string json)
+    /// <summary>执行单条前端指令；返回 true 表示队列状态有变更需要立即回推快照。</summary>
+    private static bool HandleSingleCommand(string op, string seg)
     {
-        var list = new System.Collections.Generic.List<(string, string)>();
+        if (op == "preview")
+        {
+            int reqId = ExtractInt(seg, "reqId");
+            var key = ExtractStr(seg, "key");
+            var previewJson = RecipePlanner.BuildPreviewJson(reqId, key);
+            PushPreview(previewJson);
+            return false;
+        }
+        if (op == "enqueueTree" || op == "enqueue")
+        {
+            int qty = ExtractInt(seg, "qty");
+            var key = ExtractStr(seg, "key");
+            int count = qty <= 0 ? 1 : qty;
+            if (QueueRunner.EnqueueTree(key, count, out var added, out var targetName, out var failMsg))
+            {
+                var msg = added > 1
+                    ? $"已一键入队 {added} 项任务（目标：{targetName}×{count}）"
+                    : $"已加入制作队列：{targetName}×{count}（材料留在原处，已记账）";
+                Ac_PopText_AddPopText.SendAction(msg);
+            }
+            else
+            {
+                CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 入队失败: " + failMsg);
+                Ac_PopText_AddPopText.SendAction("入队失败：" + failMsg);
+            }
+            return true;
+        }
+        if (op == "cancel")
+        {
+            int id = ExtractInt(seg, "id");
+            if (id > 0) QueueRunner.Cancel(id, out _);
+            return true;
+        }
+        if (op == "cancelBatch")
+        {
+            int batchId = ExtractInt(seg, "batchId");
+            if (batchId > 0 && QueueRunner.CancelBatch(batchId, out var removed, out _))
+                Ac_PopText_AddPopText.SendAction($"已取消整批任务（共 {removed} 项）");
+            return true;
+        }
+        return false;
+    }
+
+    internal static void PushPreview(string previewJson)
+    {
+        try
+        {
+            var web = GetWebView();
+            if (web == null || string.IsNullOrEmpty(previewJson)) return;
+            web.ExecuteJavaScript("window.__CQ__&&__CQ__.setPreview&&__CQ__.setPreview(" + QuoteJs(previewJson) + ")", Ack);
+        }
+        catch (Exception e)
+        {
+            CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 预览回推异常: " + e.Message);
+        }
+    }
+
+    private static List<(string op, string seg)> ParseCommands(string json)
+    {
+        var list = new List<(string, string)>();
         int i = 0;
         while (i < json.Length)
         {
@@ -190,7 +302,7 @@ internal static class QueueUi
         return json.Substring(q1 + 1, q2 - q1 - 1);
     }
 
-    private static Vuplex.WebView.IWebView GetWebView()
+    private static IWebView GetWebView()
     {
         try
         {
@@ -204,10 +316,9 @@ internal static class QueueUi
 
     internal static State_Web_ToolTable ToolTableStatePublic() => ToolTableState();
 
-    private static State_Web_ToolTable _watchedState;      // 已订阅的 state 实例（UI 重开重建即重订）
-    private static readonly System.Collections.Generic.List<Il2CppSystem.IDisposable> _subs = new();
+    private static State_Web_ToolTable _watchedState;
+    private static readonly List<Il2CppSystem.IDisposable> _subs = new();
 
-    /// <summary>订阅官方弹窗开关（幂等；UI 重开自动重订）。拦截判定见调用点注释。</summary>
     private static void WatchStateProps()
     {
         try
@@ -218,16 +329,13 @@ internal static class QueueUi
                 if (_watchedState != null) { foreach (var d in _subs) d?.Dispose(); _subs.Clear(); _watchedState = null; }
                 return;
             }
-            if (ReferenceEquals(st, _watchedState)) return;      // 已订阅
+            if (ReferenceEquals(st, _watchedState)) return;
             foreach (var d in _subs) d?.Dispose();
             _subs.Clear();
             _watchedState = st;
             var cb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<bool>>(
                 new Action<bool>(v => { if (v) OnOfficialPopupSwitch(); }));
             Il2CppSystem.IDisposable d1 = null, d2 = null;
-            // 审查修1：AnonymousRObserver<bool> 是 AOT 未实例化的值类型泛型组合（运行时构造可能抛异常
-            // 被吞=拦截静默失效）；改用 ObservableSubscribeExtensions.Subscribe<bool>(source, Action)
-            // ——dump 实证该组合游戏自身实例化过（RVA 0xDBBB00），AOT 安全。
             try { if (st.IsCrafting != null) d1 = R3.ObservableSubscribeExtensions.Subscribe<bool>(st.IsCrafting, cb); }
             catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] IsCrafting 订阅失败: " + e.Message); }
             try { if (st.ResultShow != null) d2 = R3.ObservableSubscribeExtensions.Subscribe<bool>(st.ResultShow, cb); }
@@ -238,45 +346,30 @@ internal static class QueueUi
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 弹窗订阅异常: " + e.Message); }
     }
 
-    /// <summary>官方弹窗开关被置 true（同帧）：判定来源，队列相关则写回 false 掐断推送。</summary>
     private static void OnOfficialPopupSwitch()
     {
         try
         {
-            // 队列在制 or 刚完成（3s 窗）
             bool qActive = QueueState.JustDoneAt > 0 && UnityEngine.Time.unscaledTime - QueueState.JustDoneAt < 3f;
             for (int i = 0; i < QueueState.Tasks.Count; i++)
                 if (QueueState.Tasks[i].Status == TaskStatus.Dispatched) { qActive = true; break; }
             if (!qActive) return;
-            // 玩家前台特征：当前台在制作（自己做）或 WaitingReceive（自己刚做完要收下）→ 不拦
             var st = _watchedState;
             if (st == null) return;
-            var world = GameCore.HotUpdate.BaseSingleton<GameCore.HotUpdate.Battle.Logic.BattleLogicWorld>.Instance;
+            var world = BaseSingleton<GameCore.HotUpdate.Battle.Logic.BattleLogicWorld>.Instance;
             var ttm = world?._ToolTableManager;
             if (ttm == null) return;
             var cur = ttm.GetToolTableState(st.CurrentFurnitureId);
-            // 玩家前台事件保护：Making/WaitingReceive/NoReceive 全态（审查补：NoReceive=玩家
-            // 自己的失败弹窗，缺保护会被误吞——既有缺口随本次一并收口）
-            if (cur == GameCore.HotUpdate.HandMadeState.Making || cur == GameCore.HotUpdate.HandMadeState.WaitingReceive
-                || cur == GameCore.HotUpdate.HandMadeState.NoReceive)
+            if (cur == HandMadeState.Making || cur == HandMadeState.WaitingReceive || cur == HandMadeState.NoReceive)
                 return;
-            // 队列台事件：同帧掐断
             st.IsCrafting.Value = false;
             st.ResultShow.Value = false;
-            // HandMadeState 同帧写回 Idle（2026-11-19 取证）：官方 RA_CheckResult（开工）/
-            // RA_Result（完成）均无视 FurnitureId 直写全局单例 state.HandMadeState（0x2D327E4
-            // 写 1 / 0x2D38F77 写 action.State）——队列台一动就污染前台台状态；RA_RecipeClick
-            // 与 RA_Make 入口都检查 HandMadeState!=Idle 直接拒（0x2D381DE / 0x2D35EFC，连提示
-            // 都没有）=「制作中点配方取料/开始制作无响应」。两处污染写都在 IsCrafting/ResultShow
-            // RP 写 true（同步触发本回调）之前 → 写回必为终值；同帧稍后 webui flush 序列化时
-            // 值已是 Idle。
-            st.HandMadeState = GameCore.HotUpdate.HandMadeState.Idle;
+            st.HandMadeState = HandMadeState.Idle;
             CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 队列弹窗已在推送层掐断");
         }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 弹窗拦截异常: " + e.Message); }
     }
 
-    /// <summary>ToolTable state（界面未开=null，DrawerTabs.GetStateByUI 同款非泛型路径）。</summary>
     private static State_Web_ToolTable ToolTableState()
     {
         try
@@ -288,21 +381,19 @@ internal static class QueueUi
         catch { return null; }
     }
 
-    /// <summary>当前打开工作台的家具 id（台面现料源；界面未开=0）。</summary>
     internal static long CurrentToolTableFurnitureId()
     {
         try { return ToolTableState()?.CurrentFurnitureId ?? 0; } catch { return 0; }
     }
 
-    /// <summary>取消/入队后立即回推快照（不等 0.5s 签名周期）。</summary>
     internal static void PushSnapshotNow()
     {
         try
         {
             var web = GetWebView();
-            if (web == null) return;
+            if (web == null || !_uiVisible) return;
             var snap = QueueState.SnapshotJson();
-            _lastSig = "";                                                      // 强制下轮也推
+            _lastSig = BuildSnapshotSig();
             QueueState.JustFinishedTaskId = 0;
             web.ExecuteJavaScript("window.__CQ__&&__CQ__.setData(" + QuoteJs(snap) + ")", Ack);
         }
@@ -323,10 +414,9 @@ internal static class QueueUi
         return any ? v : 0;
     }
 
-    /// <summary>JSON 文本作为 JS 字符串字面量（双引号包裹）。</summary>
     private static string QuoteJs(string s)
     {
-        var sb = new System.Text.StringBuilder(s.Length + 8);
+        var sb = new StringBuilder(s.Length + 8);
         sb.Append('"');
         foreach (var ch in s)
         {
@@ -348,14 +438,25 @@ internal static class QueueUi
         try
         {
             var asm = Assembly.GetExecutingAssembly();
-            var name = asm.GetName().Name + ".queueui.page.js";
-            using var sr = new StreamReader(asm.GetManifestResourceStream(name));
-            return sr.ReadToEnd();
+            var prefix = asm.GetName().Name + ".";
+            var page = ReadResource(asm, prefix + "queueui.page.js");
+            if (string.IsNullOrEmpty(page)) return null;
+            var picker = ReadResource(asm, prefix + "queueui.picker.js");
+            if (string.IsNullOrEmpty(picker)) return page;
+            return "(function(){" + page.Trim() + "\n" + picker.Trim() + "})()";
         }
         catch (Exception e)
         {
-            CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] queueui.page.js 资源读取失败: " + e.Message);
+            CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] JS 资源读取失败: " + e.Message);
             return null;
         }
+    }
+
+    private static string ReadResource(Assembly asm, string fullName)
+    {
+        using var stream = asm.GetManifestResourceStream(fullName);
+        if (stream == null) return null;
+        using var sr = new StreamReader(stream);
+        return sr.ReadToEnd();
     }
 }
