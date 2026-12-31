@@ -165,9 +165,6 @@ internal static class QueueRunner
 
     // ── 一键配方树入队（QueueUi 调，零搬运原地记账）──────────────────
 
-    internal static bool Enqueue(int qty, string recipeKey, out string failMsg) =>
-        EnqueueTree(recipeKey, qty, out _, out _, out failMsg);
-
     internal static bool EnqueueTree(
         string recipeKey,
         int qty,

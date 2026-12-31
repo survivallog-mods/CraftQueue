@@ -5,7 +5,8 @@
     { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_RecipeClick", "member": "SendAction", "kind": "harmony", "sig": "(string)", "static": true, "why": "Prefix 拦截前台点配方取料防动用队列记账材料" },
     { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_CraftAgain", "member": "SendAction", "kind": "harmony", "sig": "()", "static": true, "why": "Prefix 拦截再造一次防动用队列记账材料" },
     { "type": "GameCore.HotUpdate.Battle.Logic.ToolTableManager", "member": "TryCreateItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix+Finalizer 标记队列自派发家具正在完工结算" },
-    { "type": "GameCore.HotUpdate.Battle.Logic.ItemManager", "member": "ForceRemoveItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix 拦截队列完工时对被并大堆的整堆删除，改为按预期量 DecreaseItemCount" }
+    { "type": "GameCore.HotUpdate.Battle.Logic.ItemManager", "member": "ForceRemoveItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix 拦截队列完工时对被并大堆的整堆删除，改为按预期量 DecreaseItemCount" },
+    { "type": "GameCore.HotUpdate.ReduxUI.WebUILayer", "member": "OnMessageFromJS", "kind": "harmony", "sig": "(object,Vuplex.WebView.EventArgs<string>)", "static": false, "why": "Prefix 拦截 ToolTable 发出的 CQ_CMD 协议消息实现零轮询事件直推" }
   ],
   "events": [
     { "kind": "redux", "name": "Ac_PopText_AddPopText" },
@@ -15,24 +16,49 @@
   ],
   "tables": [
     { "table": "Config_Furniture", "cols": ["BagId"] },
-    { "table": "Config_Item", "accessor": "Get_Config_Item", "cols": ["ItemName", "ItemName_Local"] },
-    { "table": "Config_ProductionList", "cols": ["ID", "MaterialList", "ProductID"] }
+    { "table": "Config_Item", "accessor": "Get_Config_Item", "cols": ["ItemName", "ItemName_Local", "Size", "StackLimit"] },
+    { "table": "Config_ProductionList", "cols": ["ID", "IsUseable", "MaterialList", "ProductID"] }
   ],
   "enums": [
     { "type": "GameCore.HotUpdate.HandMadeState", "used": [0, 1, 2, 3], "watchNew": true, "why": "轮询并直写复位 Idle/Making/WaitingReceive/NoReceive 状态机" },
+    { "type": "GameCore.HotUpdate.Battle.Logic.ProductionCraftLockReason", "used": [0, 1, 2, 3], "watchNew": true, "why": "读取子配方未解锁具体原因" },
     { "type": "GameCore.HotUpdate.AttrName", "used": [103], "why": "MaxStamina=103 读取精力上限" },
     { "type": "GameCore.HotUpdate.EnumNotify_ItemBag", "used": [3002], "why": "AddOrNotifyItem=3002 拆堆/扣件/回滚后同步前端物品格" }
   ],
   "webui": {
     "pages": [
-      { "dir": "ToolTable", "mode": "inject", "anchors": ["id=\"btn-craft\"", "id=\"qty-input\"", "id=\"qty-row\"", ".craft-controls", ".workbench-section", "RECIPE_CLICK", "UnitySendEvent"], "risk": "挂载加入队列按钮与队列面板，包装 core.UnitySendEvent 捕获 RECIPE_CLICK" }
+      {
+        "dir": "ToolTable",
+        "mode": "inject",
+        "anchors": [
+          "id=\"btn-craft\"",
+          "id=\"recipe-list\"",
+          "id=\"recipe-tooltip\"",
+          ".workbench-section",
+          ".recipe-item",
+          ".recipe-item-name",
+          ".recipe-fav",
+          ".craft-locked",
+          ".note-drawer",
+          ".note-drawer-head",
+          ".note-drawer-state",
+          ".note-cell.sel",
+          "data-bench-rk",
+          "data-note-anchor",
+          "SEARCH_FOCUS",
+          "UnitySendEvent"
+        ],
+        "risk": "向制造笔记行内与网格抽屉挂载小图标按钮、弹窗确认与队列面板，走 UnitySendEvent('CQ_CMD') 与 SEARCH_FOCUS"
+      }
     ]
   },
   "chains": [
+    "ToolTable.core.UnitySendEvent('CQ_CMD') -> Root.html buildProtocol(3) -> WebUILayer.OnMessageFromJS -> QueueUi.OnMessageFromJsPrefix -> 零轮询主线程消费",
+    "RecipePlanner -> Config_ProductionList / ToolTableManager.IsProductionCraftUnlocked / Config_Item.Size+StackLimit -> RecipePlanCore 递归拆解与拓扑排序",
     "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 记账余量冲突拦截",
     "Ac_ToolTable_ClearWorkbench.SendAction -> 入队前归还台面已摆配方料回原容器",
     "ItemManager.TryFindStackSplitPos + AddItem(22, ownStack:true) + DecreaseItemCount -> 开工按需拆堆与回滚",
-    "ToolTableManager.StartProduction -> GetToolTableState -> HandMadeState -> UnpackPackagesToEntrance",
+    "ToolTableManager.StartProduction -> ToolTableData.MakingTime/MakingDuration -> QueueUi 真实线性进度条",
     "ToolTableManager.TryCreateItem + ItemManager.ForceRemoveItem -> CraftConsumeGuard 完工防误吞整堆",
     "QueueRunner.NeutralizePauseTick -> BattleLogicWorld.IsPause/_lastPauseCaller(\"TryCreateItem\") -> OnResume",
     "State_Web_ToolTable.IsCrafting/ResultShow -> QueueUi.OnOfficialPopupSwitch -> 写回 HandMadeState.Idle"
