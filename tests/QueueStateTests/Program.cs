@@ -163,6 +163,7 @@ internal static class Program
         Check("容器链:去重跳0且抽屉置尾", SeqEq(o5, 1, 10, 20, 99), string.Join(",", o5));
 
         RecipePlanTests.Run(Check);
+        BatchLedgerTests.Run(Check);
 
         Console.WriteLine(_fails == 0 ? "ALL GREEN" : $"{_fails} FAILED");
         Environment.Exit(_fails == 0 ? 0 : 1);
