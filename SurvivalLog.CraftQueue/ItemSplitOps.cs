@@ -116,6 +116,28 @@ internal static class ItemSplitOps
         splits.Clear();
     }
 
+    /// <summary>
+    /// 临拆暂存容器优先级（纯函数，可单测）：
+    /// 优先工作台抽屉（合成容器，免疫 ItemStack 整理/合并且关台不清空，同时在取料链内保证余量账本守恒），
+    /// 其次后台制作台，最后才回退原容器与玩家背包（避免在背包产生临拆碎片并被整理/一键入箱回吸）。
+    /// </summary>
+    internal static List<long> BuildSplitTargetOrder(
+        long srcOwner,
+        long drawerOwner,
+        long bagOwner,
+        long fallbackFurnId)
+    {
+        long[] raw = { drawerOwner, fallbackFurnId, srcOwner, bagOwner };
+        var order = new List<long>(raw.Length);
+        var seen = new HashSet<long>();
+        for (int i = 0; i < raw.Length; i++)
+        {
+            long owner = raw[i];
+            if (owner > 0 && seen.Add(owner)) order.Add(owner);
+        }
+        return order;
+    }
+
     private static bool TryFindSplitTarget(
         ItemManager im,
         Config_Item cfg,
@@ -126,12 +148,10 @@ internal static class ItemSplitOps
         out long targetOwner,
         out Vector2Int pos)
     {
-        long[] candidates = { srcOwner, drawerOwner, bagOwner, fallbackFurnId };
-        var seen = new HashSet<long>();
-        for (int i = 0; i < candidates.Length; i++)
+        var candidates = BuildSplitTargetOrder(srcOwner, drawerOwner, bagOwner, fallbackFurnId);
+        for (int i = 0; i < candidates.Count; i++)
         {
             long owner = candidates[i];
-            if (owner <= 0 || !seen.Add(owner)) continue;
             try
             {
                 if (im.TryFindStackSplitPos(owner, cfg, out pos))
@@ -145,6 +165,99 @@ internal static class ItemSplitOps
         targetOwner = 0;
         pos = default;
         return false;
+    }
+
+    /// <summary>
+    /// 未合并单件开工暂移目标序（纯函数，可单测）：
+    /// 已在工作台抽屉或后台制作台内无需搬动；其余优先移入工作台抽屉，其次后台制作台，全满则留原处。
+    /// </summary>
+    internal static List<long> BuildStageTargetOrder(long origOwner, long drawerOwner, long fallbackFurnId)
+    {
+        var order = new List<long>(2);
+        if ((drawerOwner > 0 && origOwner == drawerOwner) || (fallbackFurnId > 0 && origOwner == fallbackFurnId))
+            return order;
+        if (drawerOwner > 0) order.Add(drawerOwner);
+        if (fallbackFurnId > 0 && fallbackFurnId != drawerOwner) order.Add(fallbackFurnId);
+        return order;
+    }
+
+    internal static bool TryStageForCraft(
+        ItemManager im,
+        ConfigManager cm,
+        long itemId,
+        long drawerOwner,
+        long fallbackFurnId,
+        out StagedMoveRecord record)
+    {
+        record = default;
+        try
+        {
+            if (im == null || cm == null || itemId <= 0) return false;
+            var it = im.GetItemData(itemId);
+            if (it == null || it.ItemCount <= 0 || it.Locked) return false;
+            long origOwner = it.OwnerId;
+            var targets = BuildStageTargetOrder(origOwner, drawerOwner, fallbackFurnId);
+            if (targets.Count == 0) return false;
+            var cfg = cm.Get_Config_Item(it.ItemConfigId);
+            if (cfg == null) return false;
+
+            var origPos = it.BagPos;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                long targetOwner = targets[i];
+                if (!im.TryFindStackSplitPos(targetOwner, cfg, out var emptyPos)) continue;
+                im.OnMoveItem(origOwner, itemId, targetOwner, emptyPos);
+                var after = im.GetItemData(itemId);
+                if (after != null && after.OwnerId == targetOwner)
+                {
+                    SyncBags(im, origOwner, targetOwner);
+                    record = new StagedMoveRecord(itemId, origOwner, targetOwner, origPos.x, origPos.y);
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (Exception e)
+        {
+            CraftQueuePlugin.Log?.LogWarning("[CraftQueue.Split] 单件暂移异常: " + e.Message);
+            return false;
+        }
+    }
+
+    internal static void RollbackStagedMoves(ItemManager im, ConfigManager cm, List<StagedMoveRecord> moves)
+    {
+        if (im == null || cm == null || moves == null || moves.Count == 0) return;
+        for (int i = moves.Count - 1; i >= 0; i--)
+        {
+            var rec = moves[i];
+            try
+            {
+                var it = im.GetItemData(rec.ItemId);
+                if (it == null || it.ItemCount <= 0 || it.OwnerId != rec.TargetOwnerId) continue;
+                var cfg = cm.Get_Config_Item(it.ItemConfigId);
+                if (cfg == null) continue;
+                if (im.TryGetTargetBagConfig(rec.OrigOwnerId, out _, out float maxW, out bool checkBurden) && checkBurden)
+                {
+                    int w = ItemWeightRules.GetActualWeight(cfg, it.ItemCount, it.UseTimes, it.InstanceWeight);
+                    if (im.GetBagCurrentWeight(rec.OrigOwnerId) + w > maxW) continue;
+                }
+                Vector2Int pos;
+                if (ItemManager.IsMaterialRackOwner(rec.OrigOwnerId))
+                    pos = new Vector2Int(rec.OrigX, rec.OrigY);
+                else if (!im.TryFindStackSplitPos(rec.OrigOwnerId, cfg, out pos))
+                    continue;
+
+                long fromOwner = it.OwnerId;
+                im.OnMoveItem(fromOwner, rec.ItemId, rec.OrigOwnerId, pos);
+                if (im.GetItemData(rec.ItemId)?.OwnerId == rec.OrigOwnerId)
+                    SyncBags(im, fromOwner, rec.OrigOwnerId);
+            }
+            catch (Exception e)
+            {
+                CraftQueuePlugin.Log?.LogWarning("[CraftQueue.Split] 单件暂移回滚异常: " + e.Message);
+            }
+        }
+        moves.Clear();
     }
 
     internal static void NotifyUpdated(ItemData item)

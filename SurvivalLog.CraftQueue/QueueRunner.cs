@@ -18,7 +18,7 @@ internal static class QueueRunner
     private static float _nextPoll;
     private static float _resumeAt;
     private static float _lastQueueActivityAt = -999f;
-    private static Dictionary<long, long> _preProductIds;
+    private static Dictionary<long, int> _preProductCounts;
     private static long _busyFurnId;
     private static int _dispatchTick;
     private static bool _everMaking;
@@ -264,6 +264,7 @@ internal static class QueueRunner
         WorkbenchOps.ResetFurnState(furn);
         CraftConsumeGuard.ClearActive();
         ItemSplitOps.RollbackSplits(WorkbenchOps.IM(), t.SplitRecords);
+        ItemSplitOps.RollbackStagedMoves(WorkbenchOps.IM(), WorkbenchOps.CM(), t.StagedMoves);
         t.CurrentIds.Clear();
         t.CurrentExpectedCounts.Clear();
         _busyFurnId = 0;
@@ -282,10 +283,12 @@ internal static class QueueRunner
         if (furn == 0) return;
 
         if (!MaterialPicker.AcquireForDispatch(
-                t.UnitMaterials, furn, null, out var ids, out var expected, out var splits, out var pf))
+                t.UnitMaterials, furn, null, out var ids, out var expected, out var splits, out var staged, out var pf, out var detail))
         {
             t.Status = TaskStatus.Blocked;
-            t.BlockedReason = pf == PickFail.NoSpace ? "容器无空格拆分堆叠材料" : "材料不足";
+            t.BlockedReason = pf == PickFail.NoSpace
+                ? "容器无空格拆分堆叠材料"
+                : (string.IsNullOrEmpty(detail) ? "材料不足" : $"材料不足（{detail}）");
             _retryAt[t.TaskId] = UnityEngine.Time.unscaledTime;
             QueueState.SyncReservedCounts();
             CraftQueuePlugin.Log.LogInfo($"[CraftQueue.Runner] #{t.TaskId} 开工取料失败（{t.BlockedReason}）→ Blocked");
@@ -298,6 +301,8 @@ internal static class QueueRunner
         foreach (var kv in expected) t.CurrentExpectedCounts[kv.Key] = kv.Value;
         t.SplitRecords.Clear();
         t.SplitRecords.AddRange(splits);
+        t.StagedMoves.Clear();
+        t.StagedMoves.AddRange(staged);
 
         CraftConsumeGuard.SetActive(furn, t.CurrentExpectedCounts);
         WorkbenchOps.TTM().StartProduction(furn, ToIl2Cpp(ids));
@@ -306,7 +311,7 @@ internal static class QueueRunner
         _everMaking = false;
         _lastPushedDur = 0f;
         _lastQueueActivityAt = UnityEngine.Time.unscaledTime;
-        _preProductIds = t.ProductIconId > 0 ? ProductCollector.ScanProductIds(t.ProductIconId, furn) : null;
+        _preProductCounts = t.ProductIconId > 0 ? ProductCollector.ScanProductCounts(t.ProductIconId, furn) : null;
         t.Status = TaskStatus.Dispatched;
 
         if (WorkbenchOps.TryReadMakingProgress(furn, out var elapsed, out var dur))
@@ -322,7 +327,7 @@ internal static class QueueRunner
         }
 
         CraftQueuePlugin.Log.LogInfo(
-            $"[CraftQueue.Runner] 派发 #{t.TaskId} {t.ProductName}（选 {ids.Count} 格，临拆 {splits.Count} 格）→ 家具 0x{furn:X}");
+            $"[CraftQueue.Runner] 派发 #{t.TaskId} {t.ProductName}（选 {ids.Count} 格，临拆 {splits.Count} 格，暂移 {staged.Count} 格）→ 家具 0x{furn:X}");
     }
 
     // ── 收尾 ─────────────────────────────────────────────────────────
@@ -347,6 +352,7 @@ internal static class QueueRunner
             }
             CraftConsumeGuard.ClearActive();
             ItemSplitOps.RollbackSplits(WorkbenchOps.IM(), t.SplitRecords);
+            ItemSplitOps.RollbackStagedMoves(WorkbenchOps.IM(), WorkbenchOps.CM(), t.StagedMoves);
             t.CurrentIds.Clear();
             t.CurrentExpectedCounts.Clear();
             bool wasMaking = _everMaking;
@@ -387,7 +393,7 @@ internal static class QueueRunner
         bool bad = state == HandMadeState.NoReceive;
 
         WorkbenchOps.ResetFurnState(furn);
-        try { ProductCollector.Collect(t, furn, _preProductIds); }
+        try { ProductCollector.Collect(t, furn, _preProductCounts); }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Runner] 收尾异常: " + e.Message); }
 
         try
@@ -395,7 +401,7 @@ internal static class QueueRunner
             var st = QueueUi.ToolTableStatePublic();
             if (st != null)
             {
-                st.ResultShow.Value = false;
+                if (st.ResultShow != null) st.ResultShow.Value = false;
                 st.PendingCraftAgain = false;
             }
         }
@@ -416,6 +422,7 @@ internal static class QueueRunner
         t.CurrentIds.Clear();
         t.CurrentExpectedCounts.Clear();
         t.SplitRecords.Clear();
+        t.StagedMoves.Clear();
 
         if (bad)
         {

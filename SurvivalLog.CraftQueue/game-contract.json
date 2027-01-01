@@ -5,8 +5,7 @@
     { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_RecipeClick", "member": "SendAction", "kind": "harmony", "sig": "(string)", "static": true, "why": "Prefix 拦截前台点配方取料防动用队列记账材料" },
     { "type": "GameCore.HotUpdate.ReduxUI.Ac_ToolTable_CraftAgain", "member": "SendAction", "kind": "harmony", "sig": "()", "static": true, "why": "Prefix 拦截再造一次防动用队列记账材料" },
     { "type": "GameCore.HotUpdate.Battle.Logic.ToolTableManager", "member": "TryCreateItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix+Finalizer 标记队列自派发家具正在完工结算" },
-    { "type": "GameCore.HotUpdate.Battle.Logic.ItemManager", "member": "ForceRemoveItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix 拦截队列完工时对被并大堆的整堆删除，改为按预期量 DecreaseItemCount" },
-    { "type": "GameCore.HotUpdate.ReduxUI.WebUILayer", "member": "OnMessageFromJS", "kind": "harmony", "sig": "(object,Vuplex.WebView.EventArgs<string>)", "static": false, "why": "Prefix 拦截 ToolTable 发出的 CQ_CMD 协议消息实现零轮询事件直推" }
+    { "type": "GameCore.HotUpdate.Battle.Logic.ItemManager", "member": "ForceRemoveItem", "kind": "harmony", "sig": "(long)", "static": false, "why": "Prefix 拦截队列完工时对被并大堆的整堆删除，改为按预期量 DecreaseItemCount" }
   ],
   "events": [
     { "kind": "redux", "name": "Ac_PopText_AddPopText" },
@@ -53,13 +52,13 @@
     ]
   },
   "chains": [
-    "Root window.vuplex.postMessage('3\\x1EToolTable\\x1ECQ_CMD\\x1E...') -> WebUILayer.OnMessageFromJS -> QueueUi.OnMessageFromJsPrefix -> 零轮询主线程消费",
+    "Root window.vuplex.postMessage('3\\x1EToolTable\\x1ECQ_CMD\\x1E...') -> WebUILayer -> WebUIVm.RegisterCallback('CQ_CMD') -> 零轮询主线程原生回调",
     "RecipePlanner -> Config_ProductionList / ToolTableManager.IsProductionCraftUnlocked / Config_Item.Size+StackLimit -> RecipePlanCore 递归拆解与拓扑排序",
     "Ac_ToolTable_RecipeClick/CraftAgain.SendAction -> CraftGate.Prefix -> 记账余量冲突拦截",
     "Ac_ToolTable_ClearWorkbench.SendAction -> 入队前归还台面已摆配方料回原容器",
-    "ItemManager.TryFindStackSplitPos + AddItem(22, ownStack:true) + DecreaseItemCount -> 开工按需拆堆与回滚",
+    "ItemManager.TryFindStackSplitPos + AddItem(22, ownStack:true) + DecreaseItemCount + OnMoveItem -> 开工按需临拆与单件暂移（优先抽屉→后台台）及回滚",
     "ToolTableManager.StartProduction -> ToolTableData.MakingTime/MakingDuration -> QueueUi 真实线性进度条",
-    "ToolTableManager.TryCreateItem + ItemManager.ForceRemoveItem -> CraftConsumeGuard 完工防误吞整堆",
+    "ToolTableManager.TryCreateItem + ItemManager.ForceRemoveItem -> CraftConsumeGuard 完工前材料核验复位与防误吞整堆",
     "QueueRunner.NeutralizePauseTick -> BattleLogicWorld.IsPause/_lastPauseCaller(\"TryCreateItem\") -> OnResume",
     "State_Web_ToolTable.IsCrafting/ResultShow -> QueueUi.OnOfficialPopupSwitch -> 写回 HandMadeState.Idle"
   ]

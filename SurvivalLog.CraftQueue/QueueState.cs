@@ -17,6 +17,9 @@ public enum TaskStatus
 /// <summary>开工临拆记录：仅用于当前在制件的取消/被拒回滚（合并回原堆）。</summary>
 public readonly record struct SplitRecord(long SplitId, long SourceId, long SourceOwnerId, int Count);
 
+/// <summary>未合并单件开工暂移记录：取消/被拒/中断时原路移回原容器（满格或超重则留原地，零丢物）。</summary>
+public readonly record struct StagedMoveRecord(long ItemId, long OrigOwnerId, long TargetOwnerId, int OrigX, int OrigY);
+
 /// <summary>一条队列任务 = 配方 × 数量，原地记账、逐件派发。</summary>
 public sealed class CraftTask
 {
@@ -35,6 +38,7 @@ public sealed class CraftTask
     public readonly List<long> CurrentIds = new();                      // 当前派发件交给 StartProduction 的实例 id
     public readonly Dictionary<long, int> CurrentExpectedCounts = new();// 当前派发件各实例预期消耗量（完工防吞堆）
     public readonly List<SplitRecord> SplitRecords = new();             // 当前派发件临拆记录（拒绝/取消时回滚）
+    public readonly List<StagedMoveRecord> StagedMoves = new();         // 当前派发件单件暂移记录（拒绝/取消时回滚）
     public TaskStatus Status = TaskStatus.Queued;
     public string BlockedReason = "";
     public bool IsFurniture;                                            // 家具包裹成品走官方原路送玄关

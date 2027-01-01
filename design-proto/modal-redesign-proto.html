@@ -1,0 +1,1079 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CraftQueue 入队确认弹窗 · 交互原型 v2</title>
+<style>
+    :root {
+        --bg-page: radial-gradient(circle at 30% 20%, #24211c 0%, #0e0e11 72%);
+        --modal-bg: linear-gradient(168deg, rgba(36, 36, 40, 0.98) 0%, rgba(18, 18, 22, 0.99) 100%);
+        --card-bg: rgba(10, 10, 13, 0.68);
+        --card-border: rgba(255, 255, 255, 0.08);
+        --text-main: #f2ede0;
+        --text-body: #d6d3cb;
+        --text-muted: #9f9ca6;
+        --gold: #FFC107;
+        --gold-soft: rgba(255, 193, 7, 0.12);
+        --gold-border: rgba(255, 193, 7, 0.45);
+        --ok: #7CE087;
+        --ok-bg: rgba(124, 224, 135, 0.12);
+        --ok-border: rgba(124, 224, 135, 0.34);
+        --sub: #6ec6ff;
+        --sub-bg: rgba(110, 198, 255, 0.12);
+        --sub-border: rgba(110, 198, 255, 0.38);
+        --warn: #f5c058;
+        --warn-bg: rgba(245, 192, 88, 0.12);
+        --warn-border: rgba(245, 192, 88, 0.48);
+        --err: #ff9c9c;
+        --err-bg: rgba(224, 93, 93, 0.14);
+        --err-border: rgba(224, 93, 93, 0.55);
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+        min-height: 100vh;
+        background: var(--bg-page);
+        color: var(--text-main);
+        font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+        padding: 18px 16px 36px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        -webkit-font-smoothing: antialiased;
+    }
+
+    /* 顶部原型场景切换栏 */
+    .proto-bar {
+        width: min(860px, 96vw);
+        padding: 12px 14px;
+        border-radius: 11px;
+        background: rgba(30, 26, 18, 0.78);
+        border: 1px solid rgba(255, 193, 7, 0.34);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+    .proto-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12.5px;
+        color: #e4d4b0;
+    }
+    .proto-head b { color: var(--gold); font-size: 13px; }
+    .proto-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .proto-tab {
+        padding: 5px 11px;
+        border-radius: 7px;
+        border: 1px solid rgba(255, 193, 7, 0.32);
+        background: rgba(255, 193, 7, 0.06);
+        color: #ebd397;
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+        transition: background .15s, border-color .15s, color .15s;
+    }
+    .proto-tab:hover { background: rgba(255, 193, 7, 0.16); border-color: var(--gold); color: #fff; }
+    .proto-tab.active {
+        background: linear-gradient(180deg, rgba(168, 118, 28, 0.9), rgba(112, 76, 16, 0.94));
+        border-color: var(--gold);
+        color: #fff7dc;
+        font-weight: 600;
+    }
+    .proto-tab:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+    .proto-desc { font-size: 11.5px; color: var(--text-muted); line-height: 1.5; }
+
+    /* 模拟工作台格子背景 + 弹窗容器 */
+    .stage {
+        width: min(860px, 96vw);
+        min-height: 600px;
+        border-radius: 14px;
+        background-color: #0b0b0e;
+        background-image:
+            linear-gradient(rgba(255,255,255,.045) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(255,255,255,.045) 1px, transparent 1px);
+        background-size: 38px 38px;
+        border: 1px solid rgba(255,255,255,.09);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px 14px;
+        position: relative;
+    }
+
+    /* ───────── 新版弹窗主体 ───────── */
+    .cq-modal {
+        width: 486px;
+        max-width: 96vw;
+        max-height: 86vh;
+        background: var(--modal-bg);
+        border: 1px solid var(--gold-border);
+        border-radius: 14px;
+        box-shadow: 0 24px 68px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(255,255,255,.04) inset;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+
+    /* 顶栏 */
+    .cq-mh {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        padding: 13px 16px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    }
+    .cq-mico {
+        width: 38px;
+        height: 38px;
+        border-radius: 8px;
+        background: linear-gradient(180deg, rgba(255, 193, 7, 0.14), rgba(255, 193, 7, 0.04));
+        border: 1px solid rgba(255, 193, 7, 0.42);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--gold);
+        flex: none;
+    }
+    .cq-mico svg { width: 21px; height: 21px; }
+    .cq-mh-txt { min-width: 0; flex: 1; }
+    .cq-mtitle { font-size: 16px; font-weight: 700; color: #fff5d6; line-height: 1.25; }
+    .cq-msub { font-size: 12px; color: var(--text-muted); margin-top: 3px; }
+    .cq-mx {
+        width: 30px; height: 30px;
+        background: none; border: none; border-radius: 6px;
+        color: #9e9ba6; font-size: 20px; cursor: pointer;
+        display: inline-flex; align-items: center; justify-content: center;
+        flex: none;
+    }
+    .cq-mx:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+    .cq-mx:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+    /* 内容滚动区 */
+    .cq-mb {
+        padding: 13px 16px 14px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+    }
+    .cq-mb::-webkit-scrollbar { width: 5px; }
+    .cq-mb::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); border-radius: 3px; }
+
+    /* 数量控制条 */
+    .cq-qbar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 12px;
+        background: var(--card-bg);
+        border: 1px solid var(--card-border);
+        border-radius: 10px;
+    }
+    .cq-qlbl { font-size: 13px; color: var(--text-main); font-weight: 600; }
+    .cq-qstep {
+        display: flex;
+        align-items: center;
+        background: #141418;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 7px;
+        overflow: hidden;
+    }
+    .cq-qstep button {
+        width: 32px; height: 30px;
+        background: none; border: none;
+        color: #d6d3cb; font-size: 16px; cursor: pointer;
+        transition: background .12s, color .12s;
+    }
+    .cq-qstep button:hover:not(:disabled) { color: var(--gold); background: rgba(255, 193, 7, 0.1); }
+    .cq-qstep button:disabled, .cq-qstep input:disabled, .cq-qmax:disabled, .cq-bok:disabled {
+        opacity: 0.36; cursor: not-allowed;
+    }
+    .cq-qstep input {
+        width: 52px; height: 30px;
+        background: none; border: none;
+        border-left: 1px solid rgba(255,255,255,.09);
+        border-right: 1px solid rgba(255,255,255,.09);
+        color: #fff; text-align: center;
+        font-size: 14px; font-weight: 700; font-family: inherit;
+        font-variant-numeric: tabular-nums;
+        outline: none;
+    }
+    .cq-qstep input:focus-visible { background: rgba(255, 193, 7, 0.12); }
+    .cq-qmax {
+        margin-left: auto;
+        height: 30px; padding: 0 12px;
+        background: var(--gold-soft);
+        border: 1px solid var(--gold-border);
+        border-radius: 7px;
+        color: var(--gold); font-size: 12px; font-weight: 600;
+        cursor: pointer; font-family: inherit;
+        font-variant-numeric: tabular-nums;
+        transition: background .15s, border-color .15s;
+    }
+    .cq-qmax:hover:not(:disabled) { background: rgba(255, 193, 7, 0.22); border-color: var(--gold); }
+    .cq-qmax:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+    .cq-meta-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-top: -6px;
+        padding: 0 2px;
+        font-size: 12px;
+        color: var(--text-muted);
+        font-variant-numeric: tabular-nums;
+    }
+    .cq-meta-row b { color: var(--gold); font-weight: 700; }
+    .cq-meta-row .drawer-warn { color: var(--warn); font-weight: 600; }
+
+    /* 警告 / 阻断条 */
+    .cq-alert {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 9px 11px;
+        border-radius: 9px;
+        font-size: 12px;
+        line-height: 1.55;
+    }
+    .cq-alert svg { width: 15px; height: 15px; flex: none; margin-top: 2px; }
+    .cq-alert.warn { background: var(--warn-bg); border: 1px solid var(--warn-border); color: #f8d891; }
+    .cq-alert.err { background: var(--err-bg); border: 1px solid var(--err-border); color: #ffb3b3; }
+
+    /* 分区卡片标题 */
+    .cq-sec {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+    }
+    .cq-sec-h {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #dfd3b8;
+    }
+    .cq-sec-h .sub-hint {
+        font-size: 11.5px;
+        font-weight: 400;
+        color: var(--text-muted);
+    }
+
+    /* ★ 核心升级 1：本配方所需材料明细表（材料 / 需要 / 现有 / 缺口与处理） */
+    .cq-mat-table {
+        background: var(--card-bg);
+        border: 1px solid var(--card-border);
+        border-radius: 9px;
+        overflow: hidden;
+    }
+    .cq-mt-head, .cq-mt-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) 54px 58px minmax(124px, 1.25fr);
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+    }
+    .cq-mt-head {
+        background: rgba(255, 255, 255, 0.035);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        font-size: 11px;
+        color: var(--text-muted);
+        font-weight: 600;
+    }
+    .cq-mt-head .num, .cq-mt-row .num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+    }
+    .cq-mt-head .st-col, .cq-mt-row .st-col {
+        text-align: right;
+        display: flex;
+        justify-content: flex-end;
+    }
+    .cq-mt-row {
+        font-size: 12.5px;
+        border-top: 1px solid rgba(255, 255, 255, 0.045);
+        padding-top: 7px;
+        padding-bottom: 7px;
+    }
+    .cq-mt-row:first-of-type { border-top: none; }
+    .cq-mt-row.is-lack { background: rgba(224, 93, 93, 0.06); }
+    .cq-mt-row.is-sub { background: rgba(110, 198, 255, 0.045); }
+
+    .cq-mt-name {
+        color: var(--text-main);
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .cq-mt-need { color: #f4e6c3; font-weight: 700; }
+    .cq-mt-have { color: var(--text-body); }
+    .cq-mt-have.short { color: var(--err); font-weight: 600; }
+
+    /* 状态徽章（文字+图标，不单靠颜色） */
+    .cq-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 5px;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+        line-height: 1.35;
+        font-variant-numeric: tabular-nums;
+    }
+    .cq-badge svg { width: 11px; height: 11px; flex: none; }
+    .cq-badge.ok { background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok); }
+    .cq-badge.sub { background: var(--sub-bg); border: 1px solid var(--sub-border); color: var(--sub); }
+    .cq-badge.err { background: var(--err-bg); border: 1px solid var(--err-border); color: var(--err); }
+    .cq-badge.goal { background: var(--gold-soft); border: 1px solid var(--gold-border); color: #ffd970; }
+
+    /* ★ 核心升级 2：需配发子任务 & 执行顺序 */
+    .cq-direct-ok {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 9px 11px;
+        border-radius: 9px;
+        background: rgba(124, 224, 135, 0.07);
+        border: 1px solid rgba(124, 224, 135, 0.28);
+        font-size: 12px;
+        color: #b7ecc0;
+    }
+    .cq-direct-ok svg { width: 15px; height: 15px; color: var(--ok); flex: none; }
+
+    .cq-sub-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        max-height: 185px;
+        overflow-y: auto;
+        padding-right: 2px;
+    }
+    .cq-sub-list::-webkit-scrollbar { width: 4px; }
+    .cq-sub-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); border-radius: 2px; }
+
+    .cq-step-card {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 7px 10px;
+        border-radius: 8px;
+        background: var(--card-bg);
+        border: 1px solid rgba(110, 198, 255, 0.24);
+    }
+    .cq-step-card.target {
+        background: rgba(255, 193, 7, 0.08);
+        border-color: rgba(255, 193, 7, 0.48);
+    }
+    .cq-step-num {
+        width: 20px; height: 20px;
+        border-radius: 50%;
+        flex: none;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 11px; font-weight: 700;
+        background: rgba(110, 198, 255, 0.16);
+        color: var(--sub);
+    }
+    .cq-step-card.target .cq-step-num {
+        background: var(--gold);
+        color: #211602;
+    }
+    .cq-step-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+    .cq-step-top {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .cq-step-name {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-main);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .cq-step-detail {
+        font-size: 11px;
+        color: var(--text-muted);
+        font-variant-numeric: tabular-nums;
+    }
+    .cq-step-detail b { color: var(--text-body); font-weight: 600; }
+    .cq-step-qty {
+        flex: none;
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--gold);
+        font-variant-numeric: tabular-nums;
+        padding-left: 4px;
+    }
+    .cq-step-card:not(.target) .cq-step-qty { color: var(--sub); }
+
+    /* ★ 核心升级 3：全链路底料核对（含子任务汇总，清楚写明 需 / 有 / 缺） */
+    .cq-base-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+    }
+    .cq-base-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 9px;
+        border-radius: 7px;
+        background: var(--card-bg);
+        border: 1px solid var(--card-border);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+    }
+    .cq-base-card.lack {
+        background: var(--err-bg);
+        border-color: var(--err-border);
+    }
+    .cq-base-left {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+    .cq-base-name {
+        color: var(--text-main);
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .cq-base-nums {
+        font-size: 11px;
+        color: var(--text-muted);
+    }
+    .cq-base-nums b { color: var(--text-body); }
+    .cq-base-card.lack .cq-base-nums b.have-val { color: var(--err); }
+
+    /* 底栏 */
+    .cq-mf {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 11px 16px;
+        border-top: 1px solid rgba(255, 255, 255, 0.09);
+        background: rgba(12, 12, 15, 0.62);
+    }
+    .cq-mf-stat {
+        font-size: 11.5px;
+        color: var(--text-muted);
+    }
+    .cq-mf-stat b { color: var(--sub); font-weight: 600; }
+    .cq-mf-acts { display: flex; gap: 9px; }
+    .cq-bcancel {
+        height: 34px; padding: 0 15px;
+        border-radius: 7px; font-size: 13px; font-family: inherit;
+        background: rgba(255,255,255,.06);
+        border: 1px solid rgba(255,255,255,.16);
+        color: #d6d3cb; cursor: pointer;
+    }
+    .cq-bcancel:hover { color: #fff; border-color: rgba(255,255,255,.32); }
+    .cq-bok {
+        height: 34px; padding: 0 18px;
+        border-radius: 7px; font-size: 13px; font-weight: 700; font-family: inherit;
+        background: linear-gradient(180deg, rgba(168,118,28,.95), rgba(110,76,16,.97));
+        border: 1px solid rgba(255,193,7,.68);
+        color: #fff6d9; cursor: pointer;
+        transition: box-shadow .15s, border-color .15s;
+    }
+    .cq-bok:hover:not(:disabled) { border-color: var(--gold); box-shadow: 0 0 12px rgba(255,193,7,.35); }
+    .cq-bcancel:focus-visible, .cq-bok:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+    .toast {
+        position: fixed;
+        bottom: 22px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 9px 18px;
+        border-radius: 8px;
+        background: rgba(22, 22, 26, 0.96);
+        border: 1px solid var(--gold-border);
+        color: #fff4d2;
+        font-size: 13px;
+        box-shadow: 0 10px 28px rgba(0,0,0,.65);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity .2s;
+    }
+    .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+    <div class="proto-head">
+        <span><b>入队弹窗优化原型 v2</b> · 点击下方场景体验不同状态（弹窗内可直接点 − / + / 最大）</span>
+    </div>
+    <div class="proto-tabs" id="proto-tabs"></div>
+    <div class="proto-desc" id="proto-desc"></div>
+</div>
+
+<div class="stage">
+    <div class="cq-modal" role="dialog" aria-modal="true" aria-labelledby="cq-mtitle">
+        <div class="cq-mh">
+            <div class="cq-mico" id="cq-mico" aria-hidden="true"></div>
+            <div class="cq-mh-txt">
+                <div class="cq-mtitle" id="cq-mtitle"></div>
+                <div class="cq-msub" id="cq-msub"></div>
+            </div>
+            <button type="button" class="cq-mx" id="cq-mx" aria-label="关闭">×</button>
+        </div>
+
+        <div class="cq-mb">
+            <!-- 数量栏 -->
+            <div class="cq-qbar">
+                <span class="cq-qlbl">制作数量</span>
+                <div class="cq-qstep">
+                    <button type="button" id="cq-qminus" aria-label="减少数量">−</button>
+                    <input type="text" id="cq-qinput" inputmode="numeric" value="1" aria-label="制作数量">
+                    <button type="button" id="cq-qplus" aria-label="增加数量">+</button>
+                </div>
+                <button type="button" class="cq-qmax" id="cq-qmax">最大 0</button>
+            </div>
+            <div class="cq-meta-row" id="cq-meta-row"></div>
+
+            <!-- 阻断/风险提示 -->
+            <div id="cq-malerts"></div>
+
+            <!-- 分区 1：本配方所需材料（需要 / 现有 / 缺口与处理） -->
+            <div class="cq-sec" id="cq-direct-sec">
+                <div class="cq-sec-h">
+                    <span id="cq-direct-title">本配方所需材料</span>
+                    <span class="sub-hint">按当前制作数量计算</span>
+                </div>
+                <div class="cq-mat-table" id="cq-direct-table"></div>
+            </div>
+
+            <!-- 分区 2：需配发子任务与入队顺序 -->
+            <div class="cq-sec" id="cq-sub-sec">
+                <div class="cq-sec-h">
+                    <span id="cq-sub-title">需配发子任务与队列顺序</span>
+                    <span class="sub-hint" id="cq-sub-hint"></span>
+                </div>
+                <div id="cq-sub-body"></div>
+            </div>
+
+            <!-- 分区 3：全链路底料核对（仅存在子任务时展示，避免与上表重复） -->
+            <div class="cq-sec" id="cq-base-sec">
+                <div class="cq-sec-h">
+                    <span>全部基础材料核对（含子任务消耗）</span>
+                    <span class="sub-hint" id="cq-base-hint"></span>
+                </div>
+                <div class="cq-base-grid" id="cq-base-grid"></div>
+            </div>
+        </div>
+
+        <div class="cq-mf">
+            <div class="cq-mf-stat" id="cq-mf-stat"></div>
+            <div class="cq-mf-acts">
+                <button type="button" class="cq-bcancel" id="cq-mcancel">取消</button>
+                <button type="button" class="cq-bok" id="cq-mok">确认入队</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+    'use strict';
+
+    var SVG = {
+        box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>',
+        check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+        branch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+        alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+        lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
+    };
+
+    var SCENARIOS = [
+        {
+            id: 'screenshot',
+            label: '1. 你截图同款（储电站）',
+            desc: '复刻你刚发的截图场景：容器现 2（缺 1 派子任务），铁丝现 25（已齐），电器元件现 3（已齐）。试着把数量点到 2 或 3，观察电器元件和容器子任务自动叠加！',
+            initQty: 1,
+            pv: {
+                ok: true, rootId: 312, name: '家用储电站包裹', yield: 1, isFurn: true,
+                maxQty: 3, drawerFree: 596, drawerCap: 600,
+                nodes: [
+                    { id: 312, prodId: 14013, name: '家用储电站包裹', yield: 1, unlocked: true, hasDye: false, isFurn: true, area: 4, stack: 1, mats: [[20102, 3], [20104, 3], [20210, 3]] },
+                    { id: 15, prodId: 20210, name: '电器元件', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 999, mats: [[20103, 1], [20104, 1], [20102, 1]] },
+                    { id: 2, prodId: 20102, name: '容器', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 999, mats: [[20002, 3]] }
+                ],
+                itemNames: { 14013: '家用储电站包裹', 20210: '电器元件', 20102: '容器', 20103: '塑胶片', 20104: '铁丝', 20002: '碎玻璃' },
+                freeStock: { 20102: 2, 20104: 25, 20210: 3, 20103: 14, 20002: 39 }
+            }
+        },
+        {
+            id: 'allstock',
+            label: '2. 全现货（无需子任务）',
+            desc: '所有半成品与材料仓库里都够用：直接展示「需要 / 现有 / 已齐」，子任务区收起为一行绿色提示，不重复显示底料核对。',
+            initQty: 1,
+            pv: {
+                ok: true, rootId: 312, name: '家用储电站包裹', yield: 1, isFurn: true,
+                maxQty: 2, drawerFree: 580, drawerCap: 600,
+                nodes: [
+                    { id: 312, prodId: 14013, name: '家用储电站包裹', yield: 1, unlocked: true, hasDye: false, isFurn: true, area: 4, stack: 1, mats: [[20102, 3], [20104, 3], [20210, 3]] },
+                    { id: 15, prodId: 20210, name: '电器元件', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 999, mats: [[20103, 1], [20104, 1], [20102, 1]] },
+                    { id: 2, prodId: 20102, name: '容器', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 999, mats: [[20002, 3]] }
+                ],
+                itemNames: { 14013: '家用储电站包裹', 20210: '电器元件', 20102: '容器', 20103: '塑胶片', 20104: '铁丝', 20002: '碎玻璃' },
+                freeStock: { 20102: 8, 20104: 20, 20210: 6, 20103: 0, 20002: 0 }
+            }
+        },
+        {
+            id: 'deep',
+            label: '3. 多层嵌套子任务',
+            desc: '3 层配方合并（自动拆解子配方且合并公共半成品）：每项子任务清楚标明「总需 / 现有 / 补造」，底部核对全链路基础材料。',
+            initQty: 2,
+            pv: {
+                ok: true, rootId: 500, name: '集成电路控制箱', yield: 1, isFurn: false,
+                maxQty: 3, drawerFree: 45, drawerCap: 120,
+                nodes: [
+                    { id: 500, prodId: 30001, name: '集成电路控制箱', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 2, stack: 10, mats: [[20220, 2], [20210, 2], [20108, 2]] },
+                    { id: 30, prodId: 20220, name: '集成电路', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 99, mats: [[20210, 2], [20215, 2]] },
+                    { id: 15, prodId: 20210, name: '电器元件', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 99, mats: [[20103, 1], [20104, 1], [20102, 1]] },
+                    { id: 22, prodId: 20215, name: '电线', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 99, mats: [[20104, 2], [20103, 1]] },
+                    { id: 2, prodId: 20102, name: '容器', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 99, mats: [[20002, 3]] }
+                ],
+                itemNames: { 30001: '集成电路控制箱', 20220: '集成电路', 20210: '电器元件', 20215: '电线', 20108: '不锈钢板', 20103: '塑胶片', 20104: '铁丝', 20102: '容器', 20002: '碎玻璃' },
+                freeStock: { 20220: 1, 20210: 2, 20215: 2, 20108: 10, 20103: 40, 20104: 50, 20102: 3, 20002: 40 }
+            }
+        },
+        {
+            id: 'shortage',
+            label: '4. 缺料无法做（最大 0）',
+            desc: '底料不足（最大可做 = 0）：数量锁定 1 份，直接材料表与底料核对同时标红「现有 / 缺口」，一眼看出差在哪样材料。',
+            initQty: 1,
+            pv: {
+                ok: true, rootId: 401, name: '腐肉排', yield: 1, isFurn: false,
+                maxQty: 0, drawerFree: 36, drawerCap: 40,
+                nodes: [
+                    { id: 401, prodId: 50002, name: '腐肉排', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 10, mats: [[50001, 2], [50003, 1]] },
+                    { id: 400, prodId: 50001, name: '腐肉块', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 10, mats: [[50000, 2]] }
+                ],
+                itemNames: { 50002: '腐肉排', 50001: '腐肉块', 50003: '食盐', 50000: '腐肉条' },
+                freeStock: { 50001: 1, 50003: 5, 50000: 0 }
+            }
+        },
+        {
+            id: 'locked',
+            label: '5. 子配方未解锁',
+            desc: '直接材料里的「集成电路」库存不够且未解锁：顶部红框明确指名，同时在材料表里标出「缺 1 · 未解锁」。',
+            initQty: 1,
+            pv: {
+                ok: true, rootId: 500, name: '集成电路控制箱', yield: 1, isFurn: false,
+                maxQty: 0, drawerFree: 40, drawerCap: 120,
+                nodes: [
+                    { id: 500, prodId: 30001, name: '集成电路控制箱', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 2, stack: 10, mats: [[20220, 2], [20108, 2]] },
+                    { id: 30, prodId: 20220, name: '集成电路', yield: 1, unlocked: false, lockReason: '制造等级不足', hasDye: false, isFurn: false, area: 1, stack: 99, mats: [[20210, 2]] }
+                ],
+                itemNames: { 30001: '集成电路控制箱', 20220: '集成电路', 20108: '不锈钢板', 20210: '电器元件' },
+                freeStock: { 20220: 1, 20108: 6, 20210: 10 }
+            }
+        },
+        {
+            id: 'drawer',
+            label: '6. 抽屉满格风险提醒',
+            desc: '材料足够但抽屉仅剩 2 格（预计中间产物峰值占 6 格）：显示黄色预警条提醒先清抽屉，仍允许确认入队。',
+            initQty: 2,
+            pv: {
+                ok: true, rootId: 312, name: '家用储电站包裹', yield: 1, isFurn: true,
+                maxQty: 3, drawerFree: 2, drawerCap: 40,
+                nodes: [
+                    { id: 312, prodId: 14013, name: '家用储电站包裹', yield: 1, unlocked: true, hasDye: false, isFurn: true, area: 4, stack: 1, mats: [[20102, 3], [20104, 3], [20210, 3]] },
+                    { id: 15, prodId: 20210, name: '电器元件', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 1, mats: [[20103, 1], [20104, 1], [20102, 1]] },
+                    { id: 2, prodId: 20102, name: '容器', yield: 1, unlocked: true, hasDye: false, isFurn: false, area: 1, stack: 1, mats: [[20002, 3]] }
+                ],
+                itemNames: { 14013: '家用储电站包裹', 20210: '电器元件', 20102: '容器', 20103: '塑胶片', 20104: '铁丝', 20002: '碎玻璃' },
+                freeStock: { 20102: 2, 20104: 25, 20210: 3, 20103: 14, 20002: 39 }
+            }
+        }
+    ];
+
+    var curIdx = 0;
+    var curQty = 1;
+
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    // 与真实 queueui.picker.js 完全同源的拆解，并补充每个子任务的 totalNeed（总需）与直接材料明细
+    function planLocal(pv, qty) {
+        var byId = {}, byProd = {};
+        var nodes = pv.nodes || [];
+        for (var i = 0; i < nodes.length; i++) {
+            byId[nodes[i].id] = nodes[i];
+            if (nodes[i].id !== pv.rootId && nodes[i].prodId > 0) byProd[nodes[i].prodId] = nodes[i];
+        }
+        var root = byId[pv.rootId];
+        var stockAvail = {}, craftedLeftover = {};
+        var fs = pv.freeStock || {};
+        for (var k in fs) if (fs[k] > 0) stockAvail[k] = fs[k];
+
+        var totalNeedByProd = {}, usedStock = {}, planned = {}, orderHint = [], baseNeed = {}, missingBase = {}, locked = [], lockedSeen = {}, visiting = {};
+        var hasDye = false;
+
+        function consumeOrCraft(cid, need) {
+            if (need <= 0) return;
+            totalNeedByProd[cid] = (totalNeedByProd[cid] || 0) + need;
+            var rem = need;
+            if (craftedLeftover[cid] > 0) {
+                var useLo = Math.min(craftedLeftover[cid], rem);
+                craftedLeftover[cid] -= useLo;
+                rem -= useLo;
+            }
+            var have = stockAvail[cid] || 0;
+            var useStock = Math.min(have, rem);
+            if (useStock > 0) {
+                stockAvail[cid] = have - useStock;
+                usedStock[cid] = (usedStock[cid] || 0) + useStock;
+                rem -= useStock;
+            }
+            var short = rem;
+            var sub = !visiting[cid] ? byProd[cid] : null;
+            if (!sub) {
+                baseNeed[cid] = (baseNeed[cid] || 0) + need;
+                if (short > 0) missingBase[cid] = (missingBase[cid] || 0) + short;
+                return;
+            }
+            if (short <= 0) return;
+            if (sub.hasDye) { hasDye = true; return; }
+            if (!sub.unlocked) {
+                if (!lockedSeen[sub.name]) { lockedSeen[sub.name] = 1; locked.push(sub.name); }
+                return;
+            }
+            var yld = Math.max(1, sub.yield || 1);
+            var crafts = Math.ceil(short / yld);
+            var left = crafts * yld - short;
+            if (left > 0) craftedLeftover[cid] = (craftedLeftover[cid] || 0) + left;
+            if (!planned[sub.id]) orderHint.push(sub.id);
+            planned[sub.id] = (planned[sub.id] || 0) + crafts;
+
+            visiting[cid] = 1;
+            var ms = sub.mats || [];
+            for (var j = 0; j < ms.length; j++) consumeOrCraft(ms[j][0], ms[j][1] * crafts);
+            delete visiting[cid];
+        }
+
+        visiting[root.prodId] = 1;
+        var rms = root.mats || [];
+        for (var r = 0; r < rms.length; r++) consumeOrCraft(rms[r][0], rms[r][1] * qty);
+        delete visiting[root.prodId];
+
+        planned[root.id] = qty;
+        if (orderHint.indexOf(root.id) < 0) orderHint.push(root.id);
+
+        // Kahn 拓扑排序
+        var ridByProd = {}, inDeg = {}, adj = {};
+        for (var a = 0; a < orderHint.length; a++) {
+            var idA = orderHint[a]; inDeg[idA] = 0; adj[idA] = [];
+            ridByProd[byId[idA].prodId] = idA;
+        }
+        for (var b = 0; b < orderHint.length; b++) {
+            var idB = orderHint[b], msB = byId[idB].mats || [];
+            for (var m = 0; m < msB.length; m++) {
+                var dep = ridByProd[msB[m][0]];
+                if (dep && dep !== idB) { adj[dep].push(idB); inDeg[idB]++; }
+            }
+        }
+        var q = [], sorted = [], placed = {};
+        for (var c = 0; c < orderHint.length; c++) if (inDeg[orderHint[c]] === 0) q.push(orderHint[c]);
+        while (q.length) {
+            var cur = q.shift(); sorted.push(cur); placed[cur] = 1;
+            for (var d = 0; d < adj[cur].length; d++) {
+                var nxt = adj[cur][d]; inDeg[nxt]--;
+                if (inDeg[nxt] === 0) q.push(nxt);
+            }
+        }
+        for (var e = 0; e < orderHint.length; e++) if (!placed[orderHint[e]]) sorted.push(orderHint[e]);
+
+        var steps = [], added = {}, meta = {}, peak = 0;
+        for (var s = 0; s < sorted.length; s++) {
+            var node = byId[sorted[s]];
+            var isT = node.id === root.id;
+            var craftsS = planned[node.id];
+            steps.push({
+                id: node.id,
+                prodId: node.prodId,
+                name: node.name,
+                crafts: craftsS,
+                yield: Math.max(1, node.yield || 1),
+                isTarget: isT,
+                totalNeed: isT ? qty : (totalNeedByProd[node.prodId] || craftsS),
+                usedStock: isT ? 0 : (usedStock[node.prodId] || 0)
+            });
+            meta[node.prodId] = { area: Math.max(1, node.area || 1), stack: Math.max(1, node.stack || 1) };
+            var msS = node.mats || [];
+            for (var mm = 0; mm < msS.length; mm++) {
+                var mc = msS[mm][0];
+                if (added[mc] > 0) added[mc] = Math.max(0, added[mc] - msS[mm][1] * craftsS);
+            }
+            if (!node.isFurn) added[node.prodId] = (added[node.prodId] || 0) + craftsS * Math.max(1, node.yield || 1);
+            var cells = 0;
+            for (var ak in added) {
+                if (added[ak] <= 0) continue;
+                var info = meta[ak] || { area: 1, stack: 1 };
+                cells += Math.ceil(added[ak] / info.stack) * info.area;
+            }
+            if (cells > peak) peak = cells;
+        }
+
+        // 本配方直接材料明细（永远完整展示每一项：需要 / 现有 / 缺口与处理）
+        var directMats = [];
+        for (var dm = 0; dm < rms.length; dm++) {
+            var cid = rms[dm][0];
+            var need = rms[dm][1] * qty;
+            var have = fs[cid] || 0;
+            var shortAmt = Math.max(0, need - have);
+            var subNode = byProd[cid] || null;
+            var totalForCid = totalNeedByProd[cid] || need;
+            var subCrafts = subNode ? (planned[subNode.id] || 0) : 0;
+            directMats.push({
+                cid: cid,
+                name: (pv.itemNames && pv.itemNames[cid]) || ('#' + cid),
+                need: need,
+                totalNeed: totalForCid,
+                have: have,
+                short: shortAmt,
+                hasSub: !!subNode,
+                subUnlocked: subNode ? !!subNode.unlocked : false,
+                subCrafts: subCrafts
+            });
+        }
+
+        var ok = !hasDye && locked.length === 0 && Object.keys(missingBase).length === 0;
+        return {
+            ok: ok, hasDye: hasDye, steps: steps, directMats: directMats,
+            baseNeed: baseNeed, missingBase: missingBase, locked: locked, peakCells: peak,
+            subCount: Math.max(0, steps.length - 1)
+        };
+    }
+
+    function renderTabs() {
+        var wrap = document.getElementById('proto-tabs');
+        wrap.innerHTML = SCENARIOS.map(function (sc, i) {
+            return '<button type="button" class="proto-tab' + (i === curIdx ? ' active' : '') + '" data-i="' + i + '">' + esc(sc.label) + '</button>';
+        }).join('');
+        var btns = wrap.querySelectorAll('.proto-tab');
+        for (var i = 0; i < btns.length; i++) {
+            btns[i].addEventListener('click', function (e) {
+                curIdx = parseInt(e.currentTarget.getAttribute('data-i'), 10) || 0;
+                curQty = SCENARIOS[curIdx].initQty || 1;
+                renderTabs();
+                renderModal();
+            });
+        }
+        document.getElementById('proto-desc').textContent = SCENARIOS[curIdx].desc;
+    }
+
+    function renderModal() {
+        var sc = SCENARIOS[curIdx];
+        var pv = sc.pv;
+        var cap = pv.maxQty > 0 ? Math.min(99, pv.maxQty) : 0;
+        var minusBtn = document.getElementById('cq-qminus');
+        var plusBtn = document.getElementById('cq-qplus');
+        var inp = document.getElementById('cq-qinput');
+        var maxBtn = document.getElementById('cq-qmax');
+
+        if (cap <= 0) {
+            curQty = 1;
+            inp.value = '1';
+            minusBtn.disabled = true;
+            plusBtn.disabled = true;
+            inp.disabled = true;
+        } else {
+            inp.disabled = false;
+            curQty = Math.max(1, Math.min(cap, curQty));
+            inp.value = String(curQty);
+            minusBtn.disabled = curQty <= 1;
+            plusBtn.disabled = curQty >= cap;
+        }
+
+        document.getElementById('cq-mico').innerHTML = SVG.box;
+        document.getElementById('cq-mtitle').textContent = pv.name;
+        document.getElementById('cq-msub').textContent = (pv.yield > 1 ? '每次产出 ×' + pv.yield + ' · ' : '') + (pv.isFurn ? '家具成品将拆到玄关' : '成品自动入工作台抽屉');
+        maxBtn.textContent = '最大 ' + pv.maxQty;
+        maxBtn.disabled = pv.maxQty <= 0;
+
+        var plan = planLocal(pv, curQty);
+        var drawerRisk = plan.ok && plan.peakCells > pv.drawerFree;
+
+        // 数量下方精简汇总行
+        document.getElementById('cq-meta-row').innerHTML =
+            '<span>' + (pv.maxQty > 0 ? ('当前最多可做 <b>' + pv.maxQty + '</b> 份') : '当前条件下无法制作') + '</span>' +
+            '<span class="' + (drawerRisk ? 'drawer-warn' : '') + '">抽屉余 ' + pv.drawerFree + ' 格 · 预计占 ' + plan.peakCells + ' 格</span>';
+
+        // 警告与阻断
+        var alerts = [];
+        if (plan.locked.length) {
+            alerts.push('<div class="cq-alert err">' + SVG.lock + '<div>' +
+                plan.locked.map(function (n) { return '「<b>' + esc(n) + '</b>」配方未解锁'; }).join('、') +
+                '，库存不足时无法自动配发子任务补造。</div></div>');
+        }
+        if (drawerRisk) {
+            alerts.push('<div class="cq-alert warn">' + SVG.alert + '<div><b>工作台抽屉空位可能不足</b>（当前剩 <b>' + pv.drawerFree + '</b> 格，预计中间产物最多占 <b>' + plan.peakCells + '</b> 格）。满格时成品会落地，建议先清理抽屉。</div></div>');
+        }
+        document.getElementById('cq-malerts').innerHTML = alerts.join('');
+
+        // 分区 1：本配方所需材料（需要 / 现有 / 缺口与处理）
+        document.getElementById('cq-direct-title').textContent = '制作 ' + pv.name + ' ×' + curQty + ' 所需材料';
+        var rowsHtml = '<div class="cq-mt-head"><span>材料名称</span><span class="num">需要</span><span class="num">现有</span><span class="st-col">缺口 / 处理</span></div>';
+        rowsHtml += plan.directMats.map(function (m) {
+            var rowCls = '';
+            var badge = '';
+            var haveCls = m.short > 0 ? ' short' : '';
+            if (m.short <= 0 && m.subCrafts > 0) {
+                rowCls = plan.ok ? ' is-sub' : ' is-lack';
+                badge = plan.ok
+                    ? '<span class="cq-badge sub">' + SVG.branch + '含子任务 · 补造 ' + m.subCrafts + '</span>'
+                    : '<span class="cq-badge err">' + SVG.alert + '含子任务缺料</span>';
+            } else if (m.short <= 0) {
+                badge = '<span class="cq-badge ok">' + SVG.check + '已齐</span>';
+            } else if (m.hasSub && !m.subUnlocked) {
+                rowCls = ' is-lack';
+                badge = '<span class="cq-badge err">' + SVG.lock + '缺 ' + m.short + ' · 未解锁</span>';
+            } else if (m.hasSub && m.subCrafts > 0 && plan.ok) {
+                rowCls = ' is-sub';
+                badge = '<span class="cq-badge sub">' + SVG.branch + '缺 ' + m.short + ' · 派子任务</span>';
+            } else if (m.hasSub && !plan.ok) {
+                rowCls = ' is-lack';
+                badge = '<span class="cq-badge err">' + SVG.alert + '缺 ' + m.short + ' · 底料不足</span>';
+            } else {
+                rowCls = ' is-lack';
+                badge = '<span class="cq-badge err">' + SVG.alert + '缺 ' + m.short + '</span>';
+            }
+            return '<div class="cq-mt-row' + rowCls + '">' +
+                '<span class="cq-mt-name">' + esc(m.name) + '</span>' +
+                '<span class="num cq-mt-need">' + m.need + '</span>' +
+                '<span class="num cq-mt-have' + haveCls + '">' + m.have + '</span>' +
+                '<span class="st-col">' + badge + '</span></div>';
+        }).join('');
+        document.getElementById('cq-direct-table').innerHTML = rowsHtml;
+
+        // 分区 2：需配发子任务与队列顺序
+        var subSec = document.getElementById('cq-sub-sec');
+        var subBody = document.getElementById('cq-sub-body');
+        var subHint = document.getElementById('cq-sub-hint');
+        if (plan.locked.length > 0) {
+            subSec.style.display = 'none';
+        } else {
+            subSec.style.display = '';
+            if (plan.subCount === 0) {
+                document.getElementById('cq-sub-title').textContent = '队列配发计划';
+                subHint.textContent = '共 1 项';
+                subBody.innerHTML = plan.ok
+                    ? '<div class="cq-direct-ok">' + SVG.check + '<span>所有材料已有现货，<b>无需配发子任务</b>，将直接加入 1 项制作任务。</span></div>'
+                    : '<div class="cq-alert err">' + SVG.alert + '<span>基础材料不足，请先补充上方标红的缺口材料。</span></div>';
+            } else {
+                document.getElementById('cq-sub-title').textContent = '需配发子任务与执行顺序';
+                subHint.textContent = plan.subCount + ' 项子任务 + 1 项成品';
+                subBody.innerHTML = '<div class="cq-sub-list">' + plan.steps.map(function (s, i) {
+                    var badge = s.isTarget
+                        ? '<span class="cq-badge goal">目标成品</span>'
+                        : '<span class="cq-badge sub">' + SVG.branch + '子任务</span>';
+                    var detail = s.isTarget
+                        ? '前置子任务完成后自动制作'
+                        : ('共需 <b>' + s.totalNeed + '</b> · 现有 <b>' + s.usedStock + '</b> · 补造 <b>' + (s.crafts * s.yield) + '</b>');
+                    return '<div class="cq-step-card' + (s.isTarget ? ' target' : '') + '">' +
+                        '<span class="cq-step-num">' + (i + 1) + '</span>' +
+                        '<div class="cq-step-main">' +
+                        '<div class="cq-step-top"><span class="cq-step-name">' + esc(s.name) + '</span>' + badge + '</div>' +
+                        '<div class="cq-step-detail">' + detail + '</div></div>' +
+                        '<span class="cq-step-qty">×' + s.crafts + '</span></div>';
+                }).join('') + '</div>';
+            }
+        }
+
+        // 分区 3：全部基础材料核对（仅在存在子任务时展示，避免单层配方重复）
+        var baseSec = document.getElementById('cq-base-sec');
+        var baseKeys = Object.keys(plan.baseNeed);
+        var showBase = plan.subCount > 0 && plan.locked.length === 0 && baseKeys.length > 0;
+        baseSec.style.display = showBase ? '' : 'none';
+        if (showBase) {
+            var names = pv.itemNames || {}, fs = pv.freeStock || {};
+            var lackCount = Object.keys(plan.missingBase).length;
+            document.getElementById('cq-base-hint').textContent = lackCount > 0 ? ('有 ' + lackCount + ' 项底料不足') : '底料全部充足';
+            document.getElementById('cq-base-grid').innerHTML = baseKeys.map(function (cid) {
+                var need = plan.baseNeed[cid], have = fs[cid] || 0, miss = plan.missingBase[cid] || 0;
+                var stBadge = miss > 0
+                    ? '<span class="cq-badge err">缺 ' + miss + '</span>'
+                    : '<span class="cq-badge ok">' + SVG.check + '已齐</span>';
+                return '<div class="cq-base-card' + (miss > 0 ? ' lack' : '') + '">' +
+                    '<div class="cq-base-left"><span class="cq-base-name">' + esc(names[cid] || ('#' + cid)) + '</span>' +
+                    '<span class="cq-base-nums">需 <b>' + need + '</b> · 有 <b class="have-val">' + have + '</b></span></div>' +
+                    stBadge + '</div>';
+            }).join('');
+        }
+
+        // 底栏汇总与按钮
+        var okBtn = document.getElementById('cq-mok');
+        okBtn.disabled = !plan.ok;
+        okBtn.textContent = plan.ok ? ('确认入队（' + plan.steps.length + ' 项）') : '无法入队';
+        document.getElementById('cq-mf-stat').innerHTML = plan.ok
+            ? (plan.subCount > 0 ? ('含 <b>' + plan.subCount + '</b> 项子任务按序自动补造') : '无需子任务，直接排入队列')
+            : '请先满足上方条件';
+    }
+
+    function showToast(msg) {
+        var el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(el._t);
+        el._t = setTimeout(function () { el.classList.remove('show'); }, 2200);
+    }
+
+    document.getElementById('cq-qminus').addEventListener('click', function () { curQty--; renderModal(); });
+    document.getElementById('cq-qplus').addEventListener('click', function () { curQty++; renderModal(); });
+    document.getElementById('cq-qmax').addEventListener('click', function () {
+        var pv = SCENARIOS[curIdx].pv;
+        if (pv.maxQty > 0) { curQty = pv.maxQty; renderModal(); }
+    });
+    document.getElementById('cq-qinput').addEventListener('input', function (e) {
+        var raw = String(e.target.value || '').replace(/[^\d]/g, '');
+        if (!raw) return;
+        curQty = parseInt(raw, 10) || 1;
+        renderModal();
+    });
+    document.getElementById('cq-mok').addEventListener('click', function () {
+        var pv = SCENARIOS[curIdx].pv;
+        var plan = planLocal(pv, curQty);
+        if (plan.ok) showToast('模拟入队成功：' + pv.name + ' ×' + curQty + '（共 ' + plan.steps.length + ' 项，含 ' + plan.subCount + ' 项子任务）');
+    });
+    document.getElementById('cq-mcancel').addEventListener('click', function () { showToast('已取消'); });
+    document.getElementById('cq-mx').addEventListener('click', function () { showToast('已关闭弹窗'); });
+
+    renderTabs();
+    renderModal();
+})();
+</script>
+</body>
+</html>

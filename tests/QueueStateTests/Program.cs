@@ -164,6 +164,7 @@ internal static class Program
 
         RecipePlanTests.Run(Check);
         BatchLedgerTests.Run(Check);
+        SplitAndGuardTests.Run(Check);
 
         Console.WriteLine(_fails == 0 ? "ALL GREEN" : $"{_fails} FAILED");
         Environment.Exit(_fails == 0 ? 0 : 1);

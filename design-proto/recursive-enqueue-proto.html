@@ -1,0 +1,1567 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CraftQueue 交互原型 · 行内入队 + 子配方一键拆解</title>
+<style>
+    :root {
+        --panel-bg: linear-gradient(168deg, rgba(34, 34, 36, 0.96) 0%, rgba(20, 20, 22, 0.98) 100%);
+        --panel-border: rgba(255, 255, 255, 0.14);
+        --slot-bg: linear-gradient(180deg, #131316 0%, #1d1d20 100%);
+        --slot-border: rgba(255, 255, 255, 0.12);
+        --text: #eee;
+        --text-dim: #9a9aa2;
+        --accent: #FFC107;
+        --accent-soft: rgba(255, 193, 7, 0.14);
+        --accent-border: rgba(255, 193, 7, 0.45);
+        --accent-glow: rgba(255, 193, 7, 0.28);
+        --danger: #e05d5d;
+        --danger-bg: rgba(224, 93, 93, 0.12);
+        --warn: #f2b749;
+        --warn-bg: rgba(242, 183, 73, 0.12);
+        --ok: #7CE087;
+        --btn-bg: linear-gradient(180deg, rgba(58, 58, 60, 0.92) 0%, rgba(38, 38, 40, 0.94) 100%);
+        --craft-bg: linear-gradient(180deg, rgba(168, 118, 28, 0.94) 0%, rgba(110, 76, 16, 0.96) 100%);
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+        background: radial-gradient(circle at 25% 18%, #252320 0%, #101012 72%);
+        color: var(--text);
+        font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+        min-height: 100vh;
+        padding: 14px 16px 32px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+    }
+
+    /* 原型测试栏（仅原型审核用） */
+    .proto-bar {
+        width: min(1160px, 98vw);
+        margin-bottom: 12px;
+        padding: 9px 14px;
+        background: rgba(95, 62, 14, 0.28);
+        border: 1px solid rgba(255, 193, 7, 0.34);
+        border-radius: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 10px;
+        font-size: 12px;
+        color: #dfd0ad;
+    }
+    .proto-bar b { color: var(--accent); margin-right: 4px; }
+    .proto-btn {
+        background: rgba(255, 193, 7, 0.08);
+        border: 1px solid rgba(255, 193, 7, 0.36);
+        color: #ffd970;
+        font-size: 12px;
+        padding: 4px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-family: inherit;
+        transition: background .15s, border-color .15s;
+    }
+    .proto-btn:hover { background: rgba(255, 193, 7, 0.18); border-color: var(--accent); }
+    .proto-btn.on { background: rgba(255, 193, 7, 0.28); border-color: var(--accent); color: #fff4cf; font-weight: 600; }
+    .proto-state { margin-left: auto; color: #bbb; font-size: 11.5px; }
+
+    /* 主布局：左侧工作台 + 右侧制造笔记（对齐游戏截图） */
+    .stage {
+        width: min(1160px, 98vw);
+        display: flex;
+        gap: 18px;
+        align-items: flex-start;
+        justify-content: center;
+    }
+
+    /* 迷你库存观察栏（原型用，方便核对剩余库存与记账预占） */
+    .stock-panel {
+        width: 230px;
+        background: var(--panel-bg);
+        border: 1px solid var(--panel-border);
+        border-radius: 12px;
+        padding: 12px;
+        box-shadow: 0 12px 36px rgba(0,0,0,.5);
+    }
+    .stock-panel h3 {
+        font-size: 13.5px;
+        color: #ffe6a8;
+        margin-bottom: 4px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    .stock-sub { font-size: 11px; color: var(--text-dim); margin-bottom: 8px; }
+    .stock-list { display: flex; flex-direction: column; gap: 4px; max-height: 540px; overflow-y: auto; }
+    .stock-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 4px 8px;
+        border-radius: 5px;
+        background: rgba(8, 8, 10, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        font-size: 12px;
+    }
+    .stock-row .s-val { font-variant-numeric: tabular-nums; color: #ddd; }
+    .stock-row .s-res { color: var(--accent); font-size: 11px; margin-left: 4px; }
+
+    /* 合体主面板：工作台 + 制造笔记 */
+    .combined-panel {
+        display: flex;
+        background: var(--panel-bg);
+        border: 1px solid var(--panel-border);
+        border-radius: 14px;
+        box-shadow: 0 16px 48px rgba(0,0,0,.6);
+        overflow: hidden;
+    }
+
+    /* 左半：工作台（旧「加入队列」按钮已移除） */
+    .workbench-section {
+        position: relative;
+        width: 392px;
+        padding: 16px 18px 20px;
+        border-right: 1px solid rgba(255, 255, 255, 0.1);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+    }
+    .workbench-section h2 {
+        font-size: 18px;
+        font-weight: 600;
+        color: #f3e4c3;
+        letter-spacing: 1.5px;
+        margin-bottom: 10px;
+    }
+    .cq-head-btn {
+        position: absolute;
+        right: 14px;
+        top: 15px;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 26px;
+        padding: 0 11px;
+        background: var(--btn-bg);
+        border: 1px solid rgba(255, 193, 7, 0.45);
+        border-radius: 13px;
+        color: var(--accent);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        font-family: inherit;
+    }
+    .cq-head-btn:hover { background: rgba(255,193,7,.14); border-color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
+    .cq-badge {
+        min-width: 17px; height: 17px; border-radius: 9px; padding: 0 4px;
+        background: var(--accent); color: #241a02; font-size: 11px; font-weight: 700;
+        display: inline-flex; align-items: center; justify-content: center;
+    }
+    .cq-badge.zero { background: rgba(255, 193, 7, 0.16); color: var(--accent); }
+    .hint-text { font-size: 12px; color: #d1a954; margin-bottom: 10px; opacity: 0.88; }
+    .bench-grid {
+        width: 342px;
+        height: 300px;
+        display: grid;
+        grid-template-columns: repeat(6, 1fr);
+        grid-template-rows: repeat(5, 1fr);
+        gap: 3px;
+        padding: 6px;
+        background: rgba(8, 8, 10, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 8px;
+    }
+    .bench-cell {
+        background: linear-gradient(180deg, #17171a 0%, #1d1d21 100%);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        border-radius: 3px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        color: #ccc;
+    }
+    .bench-cell.filled { border-color: rgba(255, 193, 7, 0.35); background: rgba(255, 193, 7, 0.08); }
+    .bench-note {
+        margin-top: 12px;
+        font-size: 11.5px;
+        color: var(--text-dim);
+        text-align: center;
+        min-height: 18px;
+    }
+    .craft-controls {
+        margin-top: auto;
+        padding-top: 22px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        width: 100%;
+    }
+    .btn {
+        background: var(--btn-bg);
+        color: #e4e6ef;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        padding: 9px 20px;
+        border-radius: 7px;
+        font-size: 13.5px;
+        cursor: pointer;
+        font-family: inherit;
+        transition: border-color .15s, background .15s;
+    }
+    .btn:hover { border-color: var(--accent); color: #fff; }
+    .btn-craft {
+        background: var(--craft-bg);
+        border-color: rgba(255, 193, 7, 0.55);
+        color: #fff6dc;
+        font-size: 15px;
+        font-weight: 700;
+        padding: 10px 36px;
+        letter-spacing: 2px;
+    }
+    .cost-label { font-size: 12.5px; color: #f5b942; font-weight: 600; }
+
+    /* 右半：制造笔记（完全对齐官方 ToolTable.html 结构） */
+    .notes-section {
+        width: 344px;
+        padding: 14px 14px 16px;
+        display: flex;
+        flex-direction: column;
+        height: 620px;
+    }
+    .notes-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    .notes-head h2 {
+        font-size: 17px;
+        font-weight: 600;
+        color: #f3e4c3;
+        flex: 1;
+    }
+    .plan-chip {
+        font-size: 11.5px;
+        color: #e8cfa0;
+        background: rgba(255, 193, 7, 0.1);
+        border: 1px solid rgba(255, 193, 7, 0.35);
+        border-radius: 6px;
+        padding: 3px 8px;
+    }
+    .plan-chip b {
+        margin-left: 4px;
+        background: var(--accent);
+        color: #201602;
+        border-radius: 4px;
+        padding: 0 4px;
+    }
+    .note-filters {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        margin-bottom: 8px;
+    }
+    .note-chip {
+        height: 22px; padding: 0 9px; font-size: 11.5px; font-family: inherit;
+        color: #9a9aa2; background: rgba(8, 8, 10, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 11px; cursor: pointer;
+    }
+    .note-chip.on { color: var(--accent); border-color: rgba(255, 193, 7, 0.72); background: rgba(72, 62, 34, 0.6); }
+    .note-view {
+        margin-left: auto;
+        display: flex;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 5px;
+        overflow: hidden;
+    }
+    .note-view button {
+        width: 26px; height: 22px; display: flex; align-items: center; justify-content: center;
+        background: transparent; border: none; color: #8a8a92; cursor: pointer;
+    }
+    .note-view button.on { color: var(--accent); background: rgba(72, 62, 34, 0.6); }
+    .note-view svg { width: 13px; height: 13px; }
+
+    .recipe-list {
+        flex: 1;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding-right: 4px;
+    }
+    .recipe-list::-webkit-scrollbar { width: 4px; }
+    .recipe-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); border-radius: 2px; }
+
+    .recipe-group-header {
+        display: flex; align-items: center; gap: 6px;
+        padding: 6px 9px; margin-top: 6px;
+        color: #ffe9b8; font-size: 13px; font-weight: 700;
+        background: linear-gradient(90deg, rgba(251, 176, 52, 0.22), rgba(25, 25, 27, 0.92));
+        border-left: 3px solid rgba(255, 193, 7, 0.6);
+        border-radius: 3px;
+    }
+    .recipe-group-header:first-child { margin-top: 0; }
+    .recipe-group-craftable {
+        margin-left: auto; font-size: 10px; color: #1a1a1a; font-weight: 700;
+        background: linear-gradient(180deg, #ffd54f 0%, #e0a92e 100%);
+        border-radius: 7px; padding: 0 5px; height: 14px; line-height: 14px;
+    }
+    .recipe-group-count { font-size: 10.5px; color: #bdae8a; font-weight: 400; }
+
+    /* 列表项：精准对齐官方 .recipe-item */
+    .recipe-item {
+        position: relative;
+        font-size: 13.5px;
+        color: #bbb;
+        padding: 7px 10px;
+        background: rgba(8, 8, 10, 0.58);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        border-left: 2px solid rgba(255, 255, 255, 0.12);
+        border-radius: 4px;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        cursor: pointer;
+        transition: color .18s, background-color .18s, border-color .18s;
+    }
+    .recipe-item:hover { color: #fff; background: rgba(24, 24, 28, 0.82); border-left-color: var(--accent); }
+    .recipe-item.can-craft { color: var(--accent); border-left-color: var(--accent); }
+    .recipe-item.on-bench { box-shadow: inset 3px 0 0 #FFC107; background: rgba(255, 193, 7, 0.07); }
+    .recipe-item.craft-locked { color: #63636b; cursor: not-allowed; border-left-color: rgba(255, 255, 255, 0.05); }
+    .recipe-item.craft-locked:hover { color: #84848c; border-left-color: rgba(255, 255, 255, 0.12); }
+
+    .recipe-icon {
+        flex: 0 0 30px; width: 30px; height: 30px;
+        display: flex; align-items: center; justify-content: center;
+        background: linear-gradient(180deg, rgba(255,255,255,.08), rgba(0,0,0,.35));
+        border: 1px solid rgba(255,255,255,.1); border-radius: 4px;
+        font-size: 16px;
+    }
+    .recipe-item.can-craft .recipe-icon { border-color: rgba(255,193,7,.45); box-shadow: 0 0 6px rgba(255,193,7,.18); }
+    .recipe-item.craft-locked .recipe-icon { filter: grayscale(1) brightness(0.5); }
+    .recipe-item-name {
+        flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    /* ★ 新增：行内入队小图标按钮（物品名右侧，★收藏与▶展开之前） */
+    .cq-row-btn {
+        flex: 0 0 auto;
+        width: 24px;
+        height: 22px;
+        padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: #f3c85c;
+        background: linear-gradient(180deg, rgba(74, 58, 22, 0.65) 0%, rgba(44, 34, 14, 0.78) 100%);
+        border: 1px solid rgba(255, 193, 7, 0.42);
+        border-radius: 4px;
+        cursor: pointer;
+        transition: background .15s, border-color .15s, color .15s, box-shadow .15s, transform .12s;
+    }
+    .cq-row-btn svg { width: 14px; height: 14px; display: block; }
+    .cq-row-btn:hover {
+        color: #fff3c4;
+        background: linear-gradient(180deg, rgba(168, 118, 28, 0.85) 0%, rgba(112, 78, 16, 0.9) 100%);
+        border-color: var(--accent);
+        box-shadow: 0 0 8px rgba(255, 193, 7, 0.35);
+    }
+    .cq-row-btn:active { transform: scale(0.94); }
+    .cq-row-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .recipe-lock-badge { font-size: 12px; color: #8a8a92; flex: 0 0 auto; }
+    .recipe-fav {
+        flex: 0 0 14px; width: 14px; text-align: center;
+        font-size: 13px; color: #8a8a92; opacity: 0.25; cursor: pointer;
+    }
+    .recipe-item:hover .recipe-fav, .recipe-fav.on { opacity: 1; }
+    .recipe-fav.on { color: var(--accent); }
+    .recipe-expand {
+        flex: 0 0 14px; width: 14px; height: 16px;
+        display: flex; align-items: center; justify-content: center;
+        color: rgba(255, 214, 120, 0.72); background: none; border: none;
+        font-size: 9px; cursor: pointer;
+    }
+    .recipe-expand.open span { transform: rotate(90deg); display: inline-block; }
+    .recipe-exp-ph { flex: 0 0 14px; width: 14px; }
+
+    .recipe-sub {
+        display: flex; flex-direction: column; gap: 3px;
+        margin: -2px 0 4px 10px;
+        padding: 5px 8px;
+        background: rgba(0, 0, 0, 0.3);
+        border-left: 2px solid rgba(255, 193, 7, 0.28);
+        border-radius: 0 4px 4px 0;
+    }
+    .sub-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #bbb; }
+    .sub-row .sub-have { margin-left: auto; font-size: 11px; color: #999; }
+    .sub-row .sub-have.lack { color: #e08b6a; }
+    .sub-row .sub-tag { font-size: 10px; color: #888; border: 1px solid rgba(255,255,255,.12); border-radius: 3px; padding: 0 4px; }
+
+    /* 网格视图 + 详情抽屉 */
+    .note-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; padding: 4px 2px; }
+    .note-cell {
+        position: relative; aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+        font-size: 24px; cursor: pointer;
+        background: linear-gradient(180deg, rgba(255,255,255,.08), rgba(0,0,0,.35));
+        border: 1px solid rgba(255,255,255,.1); border-radius: 5px;
+    }
+    .note-cell.can-craft { border-color: rgba(255,193,7,.68); box-shadow: 0 0 6px rgba(255,193,7,.22); }
+    .note-cell.craft-locked { filter: grayscale(1) brightness(0.5); }
+    .note-cell.sel { outline: 2px solid #fff; outline-offset: 1px; }
+    .note-cell .lock-mini { position: absolute; right: 4px; bottom: 3px; font-size: 11px; }
+    .note-drawer {
+        grid-column: 1 / -1; padding: 9px 10px; margin: 2px 0;
+        background: #0e0e11; border: 1px solid rgba(255,193,7,.4); border-radius: 6px;
+    }
+    .note-drawer-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; }
+    .note-drawer-name { flex: 1; font-size: 13px; color: #eee; font-weight: 600; }
+    .note-drawer-state { font-size: 11px; padding: 1px 6px; border-radius: 3px; }
+    .note-drawer-state.can { background: var(--accent); color: #1a1a1a; font-weight: 600; }
+    .note-drawer-state.lack { color: #e08b6a; border: 1px solid rgba(224,139,106,.5); }
+    .note-drawer-state.locked { color: #8a8a92; border: 1px solid rgba(255,255,255,.18); }
+
+    /* ───────── 数量选择与一键拆解确认弹窗 ───────── */
+    .cq-modal-mask {
+        position: fixed;
+        inset: 0;
+        z-index: 120;
+        background: rgba(0, 0, 0, 0.62);
+        backdrop-filter: blur(2px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+    }
+    .cq-modal-mask.open { display: flex; }
+    .cq-modal {
+        width: 440px;
+        max-width: 94vw;
+        max-height: 84vh;
+        background: linear-gradient(168deg, rgba(38, 38, 42, 0.98) 0%, rgba(20, 20, 24, 0.99) 100%);
+        border: 1px solid rgba(255, 193, 7, 0.45);
+        border-radius: 13px;
+        box-shadow: 0 22px 64px rgba(0, 0, 0, 0.78), 0 0 1px rgba(255, 255, 255, 0.08) inset;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        animation: modalIn .16s ease-out;
+    }
+    @keyframes modalIn { from { opacity: 0; transform: scale(0.96) translateY(6px); } to { opacity: 1; transform: none; } }
+    .cq-m-head {
+        display: flex; align-items: center; gap: 10px;
+        padding: 13px 16px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    }
+    .cq-m-icon {
+        width: 34px; height: 34px; border-radius: 6px; font-size: 20px;
+        display: flex; align-items: center; justify-content: center;
+        background: rgba(255, 193, 7, 0.08); border: 1px solid rgba(255, 193, 7, 0.35);
+    }
+    .cq-m-title { font-size: 15.5px; font-weight: 700; color: #fff4d2; }
+    .cq-m-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 2px; }
+    .cq-m-x {
+        margin-left: auto; background: none; border: none; color: #999;
+        font-size: 20px; cursor: pointer; padding: 2px 7px; border-radius: 5px; line-height: 1;
+    }
+    .cq-m-x:hover { color: #fff; background: rgba(255,255,255,.08); }
+    .cq-m-x:focus-visible { outline: 2px solid var(--accent); }
+
+    .cq-m-body {
+        padding: 14px 16px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+    }
+    .cq-m-body::-webkit-scrollbar { width: 4px; }
+    .cq-m-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,.2); border-radius: 2px; }
+
+    .cq-qty-bar {
+        display: flex; align-items: center; gap: 10px;
+        padding: 10px 12px;
+        background: rgba(8, 8, 10, 0.52);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 9px;
+    }
+    .cq-qty-label { font-size: 13px; color: #ddd; font-weight: 600; }
+    .cq-qty-step {
+        display: flex; align-items: center;
+        background: #141418; border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 7px; overflow: hidden;
+    }
+    .cq-qty-step button {
+        width: 30px; height: 30px; background: none; border: none;
+        color: #ccc; font-size: 16px; cursor: pointer;
+    }
+    .cq-qty-step button:hover { color: var(--accent); background: rgba(255,193,7,.08); }
+    .cq-qty-step button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .cq-qty-step input {
+        width: 52px; height: 30px; background: none; border: none;
+        border-left: 1px solid rgba(255,255,255,.08); border-right: 1px solid rgba(255,255,255,.08);
+        color: #fff; text-align: center; font-size: 14px; font-weight: 600; font-family: inherit;
+        outline: none;
+    }
+    .cq-qty-step input:focus-visible { background: rgba(255, 193, 7, 0.1); }
+    .cq-max-btn {
+        margin-left: auto; height: 30px; padding: 0 11px;
+        background: rgba(255, 193, 7, 0.1); border: 1px solid rgba(255, 193, 7, 0.45);
+        border-radius: 6px; color: var(--accent); font-size: 12px; font-weight: 600;
+        cursor: pointer; font-family: inherit;
+    }
+    .cq-max-btn:hover:not(:disabled) { background: rgba(255, 193, 7, 0.2); border-color: var(--accent); }
+    .cq-max-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .cq-max-hint { font-size: 11.5px; color: var(--text-dim); margin-top: -6px; padding: 0 2px; }
+    .cq-max-hint b { color: var(--accent); }
+
+    /* 抽屉满格风险警告 & 未解锁/缺料阻断框 */
+    .cq-alert {
+        padding: 9px 11px; border-radius: 8px; font-size: 12px; line-height: 1.55;
+        display: flex; gap: 8px; align-items: flex-start;
+    }
+    .cq-alert.warn { background: var(--warn-bg); border: 1px solid rgba(242, 183, 73, 0.52); color: #f6d38b; }
+    .cq-alert.err { background: var(--danger-bg); border: 1px solid rgba(224, 93, 93, 0.55); color: #f7b0b0; }
+    .cq-alert-ico { flex: none; margin-top: 1px; }
+
+    .cq-sec-title {
+        font-size: 12px; color: #cfc5ab; font-weight: 600;
+        display: flex; justify-content: space-between; align-items: center;
+        margin-bottom: 6px;
+    }
+    .cq-plan-list {
+        display: flex; flex-direction: column; gap: 5px;
+        max-height: 210px; overflow-y: auto; padding-right: 2px;
+    }
+    .cq-plan-list::-webkit-scrollbar { width: 4px; }
+    .cq-plan-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); border-radius: 2px; }
+    .cq-plan-row {
+        display: flex; align-items: center; gap: 8px;
+        padding: 6px 9px; border-radius: 6px;
+        background: rgba(10, 10, 13, 0.65);
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        font-size: 12.5px;
+    }
+    .cq-plan-row.target {
+        border-color: rgba(255, 193, 7, 0.45);
+        background: rgba(255, 193, 7, 0.08);
+    }
+    .cq-step-idx {
+        width: 18px; height: 18px; border-radius: 50%; flex: none;
+        background: rgba(255,255,255,.08); color: #bbb; font-size: 11px;
+        display: flex; align-items: center; justify-content: center; font-weight: 700;
+    }
+    .cq-plan-row.target .cq-step-idx { background: var(--accent); color: #221702; }
+    .cq-step-name { flex: 1; color: #eee; }
+    .cq-step-qty { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+    .cq-step-tag {
+        font-size: 10.5px; padding: 1px 5px; border-radius: 4px;
+        background: rgba(124, 224, 135, 0.12); color: var(--ok);
+    }
+    .cq-step-tag.goal { background: rgba(255, 193, 7, 0.18); color: #ffd970; }
+
+    .cq-mats-grid {
+        display: flex; flex-wrap: wrap; gap: 6px;
+    }
+    .cq-mat-pill {
+        display: inline-flex; align-items: center; gap: 5px;
+        padding: 4px 8px; border-radius: 6px; font-size: 11.5px;
+        background: rgba(10, 10, 13, 0.65); border: 1px solid rgba(255,255,255,.09);
+        color: #d8d8de; font-variant-numeric: tabular-nums;
+    }
+    .cq-mat-pill.lack {
+        border-color: rgba(224, 93, 93, 0.55); background: rgba(224, 93, 93, 0.12); color: #f7b0b0;
+    }
+
+    .cq-m-foot {
+        display: flex; justify-content: flex-end; align-items: center; gap: 10px;
+        padding: 12px 16px;
+        border-top: 1px solid rgba(255, 255, 255, 0.09);
+        background: rgba(12, 12, 15, 0.55);
+    }
+    .cq-btn-cancel {
+        height: 34px; padding: 0 16px; border-radius: 7px; font-size: 13px;
+        background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.16);
+        color: #ccc; cursor: pointer; font-family: inherit;
+    }
+    .cq-btn-cancel:hover { color: #fff; border-color: rgba(255,255,255,.32); }
+    .cq-btn-ok {
+        height: 34px; padding: 0 18px; border-radius: 7px; font-size: 13px; font-weight: 700;
+        background: var(--craft-bg); border: 1px solid rgba(255, 193, 7, 0.65);
+        color: #fff6d9; cursor: pointer; font-family: inherit;
+    }
+    .cq-btn-ok:hover:not(:disabled) { border-color: var(--accent); box-shadow: 0 0 12px rgba(255,193,7,.32); }
+    .cq-btn-ok:disabled { opacity: 0.38; cursor: not-allowed; filter: grayscale(0.5); }
+    .cq-btn-cancel:focus-visible, .cq-btn-ok:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    /* ───────── 右侧队列面板（含「用于：XXX」与「取消整批」）───────── */
+    .cq-panel {
+        position: fixed; right: 16px; top: 50%; transform: translateY(-50%);
+        width: 310px; max-height: 80vh; z-index: 80;
+        background: linear-gradient(168deg, rgba(34, 34, 36, 0.97), rgba(20, 20, 22, 0.98));
+        border: 1px solid rgba(255, 193, 7, 0.38); border-radius: 14px;
+        box-shadow: 0 16px 50px rgba(0,0,0,.68);
+        display: none; flex-direction: column; overflow: hidden;
+    }
+    .cq-panel.open { display: flex; }
+    .cq-ph {
+        display: flex; align-items: center; gap: 8px;
+        padding: 12px 14px 10px; border-bottom: 1px solid rgba(255,255,255,.1);
+        font-size: 15px; font-weight: 700;
+    }
+    .cq-x {
+        margin-left: auto; background: none; border: none; color: #999;
+        font-size: 18px; cursor: pointer; padding: 2px 6px; border-radius: 5px;
+    }
+    .cq-x:hover { color: #fff; background: rgba(255,255,255,.08); }
+    .cq-list { flex: 1; overflow-y: auto; padding: 8px 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+    .cq-empty { color: #999; font-size: 12px; text-align: center; padding: 28px 6px; line-height: 1.8; }
+
+    /* 同批次容器：多任务批量入队时，顶部一行显示目标名 + 「取消整批」 */
+    .cq-batch-box {
+        border: 1px solid rgba(255, 193, 7, 0.24);
+        background: rgba(255, 193, 7, 0.03);
+        border-radius: 10px;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+    }
+    .cq-batch-head {
+        display: flex; align-items: center; gap: 6px;
+        padding: 2px 4px 4px;
+        border-bottom: 1px dashed rgba(255, 255, 255, 0.09);
+        font-size: 11.5px; color: #e8cfa0;
+    }
+    .cq-batch-head .b-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .cq-batch-cancel {
+        background: rgba(224, 93, 93, 0.1);
+        border: 1px solid rgba(224, 93, 93, 0.42);
+        color: #f3a6a6;
+        font-size: 11px;
+        padding: 2px 7px;
+        border-radius: 5px;
+        cursor: pointer;
+        font-family: inherit;
+    }
+    .cq-batch-cancel:hover { background: rgba(224, 93, 93, 0.22); color: #fff; border-color: var(--danger); }
+
+    .cq-task {
+        background: linear-gradient(180deg, #131316, #1d1d20);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+        padding: 7px 9px 7px 11px;
+    }
+    .cq-task.making { border-color: rgba(255, 193, 7, 0.45); }
+    .cq-task.blocked { border-color: rgba(224, 93, 93, 0.55); background: rgba(224, 93, 93, 0.07); }
+    .cq-task.waiting-dep { border-color: rgba(242, 183, 73, 0.32); }
+    .cq-top { display: flex; align-items: center; gap: 7px; }
+    .cq-name { font-size: 13px; font-weight: 600; color: #eee; }
+    .cq-cnt { font-size: 11px; color: #999; }
+    .cq-cancel {
+        margin-left: auto; background: none; border: none; color: #999;
+        cursor: pointer; font-size: 15px; padding: 1px 5px; border-radius: 4px;
+    }
+    .cq-cancel:hover { color: var(--danger); background: rgba(224,93,93,.12); }
+    .cq-stt { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 11px; color: #999; }
+    .cq-dot { width: 7px; height: 7px; border-radius: 50%; background: #888; }
+    .cq-task.making .cq-dot { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+    .cq-task.blocked .cq-dot { background: var(--danger); }
+    .cq-task.waiting-dep .cq-dot { background: var(--warn); }
+    .cq-task.making .cq-stt .s { color: var(--accent); }
+    .cq-task.blocked .cq-stt .s { color: #f0a0a0; }
+    .cq-task.waiting-dep .cq-stt .s { color: #f6d38b; }
+    .cq-subnote { font-size: 10.5px; color: #9d9da8; margin-top: 3px; }
+    .cq-bar { height: 4px; border-radius: 2px; background: rgba(0,0,0,.5); margin-top: 5px; overflow: hidden; display: none; }
+    .cq-task.making .cq-bar { display: block; }
+    .cq-bar i { display: block; height: 100%; background: linear-gradient(90deg, #b8830a, #FFC107); transition: width .2s; }
+
+    .cq-drawer { padding: 9px 14px 12px; border-top: 1px solid rgba(255,255,255,.08); font-size: 11px; color: #999; }
+    .cq-drawer .r { display: flex; justify-content: space-between; margin-bottom: 4px; }
+    .cq-drawer .v { color: #eee; }
+    .cq-drawer .bar { height: 5px; border-radius: 3px; background: rgba(0,0,0,.5); overflow: hidden; }
+    .cq-drawer .bar i { display: block; height: 100%; background: linear-gradient(90deg, #b8830a, #FFC107); transition: width .3s; }
+
+    .toast-wrap {
+        position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+        z-index: 150; display: flex; flex-direction: column; gap: 6px; align-items: center;
+    }
+    .toast {
+        padding: 8px 18px; border-radius: 8px; font-size: 13px;
+        background: rgba(24,24,28,.96); border: 1px solid rgba(255,193,7,.45); color: #fff3cf;
+        box-shadow: 0 8px 24px rgba(0,0,0,.55);
+    }
+    .toast.warn { border-color: rgba(224,93,93,.6); color: #f6b3b3; }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+    <b>原型审核控制条</b>
+    <button class="proto-btn" id="btn-sim-drawer">抽屉压到剩 4 格</button>
+    <button class="proto-btn" id="btn-sim-stack">切换堆叠 Mod：关（单格 1 件）</button>
+    <button class="proto-btn" id="btn-sim-half">塞入现成半成品（铁丝×5 / 电线×2）</button>
+    <button class="proto-btn" id="btn-sim-block">模拟队首子任务挂起</button>
+    <button class="proto-btn" id="btn-sim-reset">重置演示</button>
+    <span class="proto-state" id="proto-state"></span>
+</div>
+
+<div class="stage">
+    <!-- 左：原型用库存透视表 -->
+    <div class="stock-panel">
+        <h3>当前仓库库存 <span style="font-size:11px;color:#999">（原型辅助观察）</span></h3>
+        <div class="stock-sub">入队仅记账，成品入抽屉后自动抵扣</div>
+        <div class="stock-list" id="stock-list"></div>
+    </div>
+
+    <!-- 中+右：高保真工作台 + 制造笔记 -->
+    <div class="combined-panel">
+        <div class="workbench-section">
+            <h2>工作台</h2>
+            <button class="cq-head-btn" id="cq-head-btn" title="打开/收起制作队列">
+                队列 <span class="cq-badge zero" id="cq-badge">0</span>
+            </button>
+            <div class="hint-text">点击右侧配方行摆料 · 点名右小图标一键入队</div>
+            <div class="bench-grid" id="bench-grid"></div>
+            <div class="bench-note" id="bench-note">原工作台底部的「加入队列」按钮已移除，统一迁至右侧笔记</div>
+            <div class="craft-controls">
+                <button class="btn" id="btn-clear">清空</button>
+                <button class="btn btn-craft" id="btn-craft">制造</button>
+                <div class="cost-label">⚡ 精力: 8</div>
+            </div>
+        </div>
+
+        <div class="notes-section">
+            <div class="notes-head">
+                <h2>制造笔记</h2>
+                <span class="plan-chip">家具规划<b>41</b></span>
+            </div>
+            <div class="note-filters">
+                <button class="note-chip" id="f-all">全部</button>
+                <button class="note-chip" id="f-unlocked">已解锁</button>
+                <div class="note-view">
+                    <button id="v-list" class="on" title="列表视图">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+                    </button>
+                    <button id="v-grid" title="网格视图（点格子展开抽屉看按钮）">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                    </button>
+                </div>
+            </div>
+            <div class="recipe-list" id="recipe-list"></div>
+        </div>
+    </div>
+</div>
+
+<!-- 数量确认弹窗 -->
+<div class="cq-modal-mask" id="cq-modal-mask" role="dialog" aria-modal="true">
+    <div class="cq-modal">
+        <div class="cq-m-head">
+            <div class="cq-m-icon" id="m-icon"></div>
+            <div>
+                <div class="cq-m-title" id="m-title"></div>
+                <div class="cq-m-sub" id="m-sub"></div>
+            </div>
+            <button class="cq-m-x" id="m-close" aria-label="关闭">×</button>
+        </div>
+        <div class="cq-m-body">
+            <div class="cq-qty-bar">
+                <span class="cq-qty-label">制作数量</span>
+                <div class="cq-qty-step">
+                    <button type="button" id="m-minus" aria-label="减少">−</button>
+                    <input type="text" id="m-qty" inputmode="numeric" value="1" aria-label="制作数量">
+                    <button type="button" id="m-plus" aria-label="增加">+</button>
+                </div>
+                <button type="button" class="cq-max-btn" id="m-max">最大 1</button>
+            </div>
+            <div class="cq-max-hint" id="m-max-hint"></div>
+            <div id="m-alerts"></div>
+            <div id="m-plan-wrap">
+                <div class="cq-sec-title">
+                    <span id="m-plan-title">将按顺序加入队列</span>
+                    <span id="m-plan-extra" style="color:#9a9aa2;font-weight:400"></span>
+                </div>
+                <div class="cq-plan-list" id="m-plan-list"></div>
+            </div>
+            <div id="m-mats-wrap">
+                <div class="cq-sec-title"><span>需消耗基础材料</span></div>
+                <div class="cq-mats-grid" id="m-mats-grid"></div>
+            </div>
+        </div>
+        <div class="cq-m-foot">
+            <button type="button" class="cq-btn-cancel" id="m-cancel">取消</button>
+            <button type="button" class="cq-btn-ok" id="m-ok">确认入队</button>
+        </div>
+    </div>
+</div>
+
+<!-- 右侧制作队列面板 -->
+<div class="cq-panel open" id="cq-panel">
+    <div class="cq-ph">
+        制作队列 <span class="cq-badge zero" id="cq-pbadge">0</span>
+        <button class="cq-x" id="cq-x" title="收起">×</button>
+    </div>
+    <div class="cq-list" id="cq-list"></div>
+    <div class="cq-drawer">
+        <div class="r"><span>工作台抽屉（真实占格）</span><span class="v" id="cq-dv">12 / 120 格</span></div>
+        <div class="bar"><i id="cq-df" style="width:10%"></i></div>
+    </div>
+</div>
+
+<div class="toast-wrap" id="toast-wrap"></div>
+
+<script>
+'use strict';
+
+// ── 真实游戏配方子集（含 1~5 层嵌套、共享子材料、未解锁目标、未解锁子配方）──
+const ITEMS = {
+    iron:     { name: '铁皮',     icon: '🔩', area: 1 },
+    plastic:  { name: '废塑料',   icon: '🧴', area: 1 },
+    wood:     { name: '木片',     icon: '🪵', area: 1 },
+    glass:    { name: '碎玻璃',   icon: '🪟', area: 1 },
+    sheet:    { name: '塑胶片',   icon: '▭',  area: 1 },
+    wire_fe:  { name: '铁丝',     icon: '➰', area: 1 },
+    plank:    { name: '木板',     icon: '🟫', area: 2 },
+    jar:      { name: '容器',     icon: '🫙', area: 1 },
+    fine_fe:  { name: '精致铁皮', icon: '🛡️', area: 2 },
+    rod:      { name: '铁棍',     icon: '📏', area: 2 },
+    part_fe:  { name: '铁制零件', icon: '⚙️', area: 1 },
+    cable:    { name: '电线',     icon: '🔌', area: 1 },
+    comp:     { name: '电器元件', icon: '🧩', area: 1 },
+    ic:       { name: '集成电路', icon: '💾', area: 1 },
+    steel:    { name: '不锈钢板', icon: '⬜', area: 2 },
+    plywood:  { name: '胶合板',   icon: '🟧', area: 2 },
+    carbon:   { name: '碳纤维板', icon: '⬛', area: 2 },
+    coil:     { name: '超导线圈', icon: '🌀', area: 1 },
+    battery:  { name: '高能电池', icon: '🔋', area: 2 },
+    tglass:   { name: '钢化玻璃', icon: '🔷', area: 2 },
+    r_core:   { name: '核心零件', icon: '🔧', area: 2 },
+    r_base:   { name: '机器人基座', icon: '🧱', area: 4 },
+    r_arm:    { name: '机械臂',   icon: '🦾', area: 2 },
+    r_chip:   { name: '核心芯片', icon: '🧠', area: 1 },
+    robot:    { name: 'HK 整理机器人包裹', icon: '🤖', area: 4, furniture: true },
+};
+
+const RECIPES = [
+    // 基础材料
+    { key: 'sheet',   cat: '基础材料', prod: 'sheet',   yield: 1, unlocked: true,  mats: { plastic: 3 } },
+    { key: 'wire_fe', cat: '基础材料', prod: 'wire_fe', yield: 1, unlocked: true,  mats: { iron: 3 } },
+    { key: 'plank',   cat: '基础材料', prod: 'plank',   yield: 1, unlocked: true,  mats: { wood: 3 } },
+    { key: 'jar',     cat: '基础材料', prod: 'jar',     yield: 1, unlocked: true,  mats: { glass: 3 } },
+    { key: 'fine_fe', cat: '基础材料', prod: 'fine_fe', yield: 1, unlocked: true,  mats: { iron: 4 } },
+    { key: 'tglass',  cat: '基础材料', prod: 'tglass',  yield: 1, unlocked: true,  mats: { glass: 4 } },
+    { key: 'rod',     cat: '基础材料', prod: 'rod',     yield: 1, unlocked: true,  mats: { fine_fe: 2 } },
+    { key: 'part_fe', cat: '基础材料', prod: 'part_fe', yield: 1, unlocked: true,  mats: { rod: 2 } },
+    { key: 'steel',   cat: '基础材料', prod: 'steel',   yield: 1, unlocked: true,  mats: { fine_fe: 3 } },
+    { key: 'cable',   cat: '基础材料', prod: 'cable',   yield: 1, unlocked: true,  mats: { wire_fe: 3, plastic: 2 } },
+    { key: 'comp',    cat: '基础材料', prod: 'comp',    yield: 1, unlocked: true,  mats: { sheet: 1, wire_fe: 1, jar: 1 } },
+    { key: 'ic',      cat: '基础材料', prod: 'ic',      yield: 1, unlocked: true,  mats: { comp: 3 } },
+    { key: 'plywood', cat: '基础材料', prod: 'plywood', yield: 1, unlocked: true,  mats: { plank: 2, sheet: 1 } },
+    // 当前配方未解锁（测试：行内不显示按钮）
+    { key: 'carbon',  cat: '基础材料', prod: 'carbon',  yield: 1, unlocked: false, lockReason: '制造等级不足（需 Lv.5）', mats: { plywood: 2, plastic: 2 } },
+    // 子配方未解锁（测试：coil 未解锁，battery 已解锁 -> 点开弹窗提示）
+    { key: 'coil',    cat: '电力能源', prod: 'coil',    yield: 1, unlocked: false, lockReason: '尚未学习该配方', mats: { cable: 2, iron: 2 }, hidden: true },
+    { key: 'battery', cat: '电力能源', prod: 'battery', yield: 1, unlocked: true,  mats: { coil: 2, plastic: 3 } },
+    // 5 层嵌套大件（演示合并累加 + 拓扑序 + 抽屉满格提醒 + 取消整批）
+    { key: 'r_core',  cat: '工具器件', prod: 'r_core',  yield: 1, unlocked: true,  mats: { steel: 1, cable: 2 }, hidden: true },
+    { key: 'r_base',  cat: '工具器件', prod: 'r_base',  yield: 1, unlocked: true,  mats: { plywood: 2, cable: 2 }, hidden: true },
+    { key: 'r_arm',   cat: '工具器件', prod: 'r_arm',   yield: 1, unlocked: true,  mats: { part_fe: 1, cable: 2 }, hidden: true },
+    { key: 'r_chip',  cat: '工具器件', prod: 'r_chip',  yield: 1, unlocked: true,  mats: { ic: 3, tglass: 2 }, hidden: true },
+    { key: 'robot',   cat: '高阶装备', prod: 'robot',   yield: 1, unlocked: true,  mats: { r_core: 1, r_base: 1, r_arm: 1, r_chip: 1 } },
+];
+
+const RECIPE_BY_KEY = Object.fromEntries(RECIPES.map(r => [r.key, r]));
+const RECIPE_BY_PROD = Object.fromEntries(RECIPES.map(r => [r.prod, r]));
+
+const QUEUE_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h11M4 12h11M4 18h7"/><path d="M18 14v6M15 17h6"/></svg>';
+
+const ST = {
+    stock: {},
+    drawerUsed: 12,
+    drawerCap: 120,
+    stackLimit: 1,
+    tasks: [],
+    nextTaskId: 1,
+    nextBatchId: 1,
+    viewGrid: false,
+    filterUnlocked: false,
+    gridSel: '',
+    benchKey: '',
+    expanded: new Set(),
+    favs: new Set(['cable', 'robot']),
+    modal: { open: false, key: '', qty: 1 },
+};
+
+function resetDemo() {
+    ST.stock = {
+        iron: 260, plastic: 120, wood: 60, glass: 80,
+        sheet: 0, wire_fe: 0, plank: 0, jar: 0, fine_fe: 0, rod: 0,
+        part_fe: 0, cable: 0, comp: 0, ic: 0, steel: 0, plywood: 0,
+        tglass: 0, coil: 0, r_core: 0, r_base: 0, r_arm: 0, r_chip: 0,
+    };
+    ST.drawerUsed = 12;
+    ST.stackLimit = 1;
+    ST.tasks = [];
+    ST.benchKey = '';
+    $('btn-sim-stack').textContent = '切换堆叠 Mod：关（单格 1 件）';
+    $('btn-sim-stack').classList.remove('on');
+    renderAll();
+    toast('已重置演示数据');
+}
+
+const $ = id => document.getElementById(id);
+
+// ── 账本算法（与 Spec §4.3 完全同源：同批内部待产抵扣 + 上游 Blocked 防虚高预占）──
+function computeReserved() {
+    const reserved = {};
+    const batchPending = {}; // `${batchId}:${cid}` -> pending yield
+    for (const t of ST.tasks) {
+        if (t.left <= 0 || t.status === 'done') continue;
+        const r = RECIPE_BY_KEY[t.key];
+        if (t.status === 'blocked') {
+            if (t.isSub) {
+                const pk = `${t.batchId}:${r.prod}`;
+                batchPending[pk] = (batchPending[pk] || 0) + r.yield * t.left;
+            }
+            continue;
+        }
+        for (const [cid, unit] of Object.entries(r.mats)) {
+            let need = unit * t.left;
+            const pk = `${t.batchId}:${cid}`;
+            const pend = batchPending[pk] || 0;
+            if (pend > 0) {
+                const take = Math.min(pend, need);
+                batchPending[pk] = pend - take;
+                need -= take;
+            }
+            if (need > 0) reserved[cid] = (reserved[cid] || 0) + need;
+        }
+        if (t.isSub) {
+            const pk = `${t.batchId}:${r.prod}`;
+            batchPending[pk] = (batchPending[pk] || 0) + r.yield * t.left;
+        }
+    }
+    return reserved;
+}
+
+function getFreeStock() {
+    const res = computeReserved();
+    const free = {};
+    for (const cid of Object.keys(ITEMS)) {
+        free[cid] = Math.max(0, (ST.stock[cid] || 0) - (res[cid] || 0));
+    }
+    return { free, res };
+}
+
+// ── 递归拆解 + 库存抵扣 + 共享合并 + 拓扑排序 + 抽屉峰值占格估算（与 Spec §4.2 / §4.4 同源）──
+function planRecipe(rootKey, qty, freeStock) {
+    const root = RECIPE_BY_KEY[rootKey];
+    if (!root) return { ok: false, error: '配方不存在' };
+    if (!root.unlocked) return { ok: false, locked: [ITEMS[root.prod].name] };
+
+    const avail = Object.assign({}, freeStock);
+    const usedFromStock = {};
+    const plannedCrafts = {};
+    const missingBase = {};
+    const baseNeed = {};
+    const locked = new Set();
+    const orderHint = [];
+
+    function consumeOrCraft(cid, need, visiting) {
+        const have = avail[cid] || 0;
+        const use = Math.min(have, need);
+        if (use > 0) {
+            avail[cid] = have - use;
+            usedFromStock[cid] = (usedFromStock[cid] || 0) + use;
+        }
+        const short = need - use;
+        const sub = RECIPE_BY_PROD[cid];
+        if (!sub || visiting.has(cid)) {
+            baseNeed[cid] = (baseNeed[cid] || 0) + need;
+            if (short > 0) missingBase[cid] = (missingBase[cid] || 0) + short;
+            return;
+        }
+        if (short <= 0) return;
+        if (!sub.unlocked) {
+            locked.add(ITEMS[cid].name);
+            return;
+        }
+        const crafts = Math.ceil(short / sub.yield);
+        const leftover = crafts * sub.yield - short;
+        if (leftover > 0) avail[cid] = (avail[cid] || 0) + leftover;
+        if (!plannedCrafts[sub.key]) orderHint.push(sub.key);
+        plannedCrafts[sub.key] = (plannedCrafts[sub.key] || 0) + crafts;
+
+        const nextVisit = new Set(visiting);
+        nextVisit.add(cid);
+        for (const [mCid, mCnt] of Object.entries(sub.mats)) {
+            consumeOrCraft(mCid, mCnt * crafts, nextVisit);
+        }
+    }
+
+    for (const [mCid, mCnt] of Object.entries(root.mats)) {
+        consumeOrCraft(mCid, mCnt * qty, new Set([root.prod]));
+    }
+    plannedCrafts[root.key] = qty;
+    orderHint.push(root.key);
+
+    // Kahn 拓扑排序（子配方 -> 父配方）
+    const keys = Object.keys(plannedCrafts);
+    const inDeg = Object.fromEntries(keys.map(k => [k, 0]));
+    const adj = Object.fromEntries(keys.map(k => [k, []]));
+    const keyByProd = {};
+    keys.forEach(k => keyByProd[RECIPE_BY_KEY[k].prod] = k);
+    for (const k of keys) {
+        for (const mCid of Object.keys(RECIPE_BY_KEY[k].mats)) {
+            const depKey = keyByProd[mCid];
+            if (depKey && depKey !== k) {
+                adj[depKey].push(k);
+                inDeg[k]++;
+            }
+        }
+    }
+    const q = orderHint.filter(k => inDeg[k] === 0);
+    const sorted = [];
+    while (q.length) {
+        const cur = q.shift();
+        sorted.push(cur);
+        for (const nxt of adj[cur]) {
+            inDeg[nxt]--;
+            if (inDeg[nxt] === 0) q.push(nxt);
+        }
+    }
+
+    const steps = sorted.map(k => {
+        const r = RECIPE_BY_KEY[k];
+        return {
+            key: k,
+            prod: r.prod,
+            name: ITEMS[r.prod].name,
+            crafts: plannedCrafts[k],
+            yield: r.yield,
+            isTarget: k === root.key,
+            usedStock: k === root.key ? 0 : (usedFromStock[r.prod] || 0),
+        };
+    });
+
+    // 抽屉峰值新增占格模拟
+    const added = {};
+    let peakCells = 0;
+    for (const s of steps) {
+        const r = RECIPE_BY_KEY[s.key];
+        for (const [mCid, mCnt] of Object.entries(r.mats)) {
+            if (added[mCid]) added[mCid] = Math.max(0, added[mCid] - mCnt * s.crafts);
+        }
+        const item = ITEMS[s.prod];
+        if (!item.furniture) {
+            added[s.prod] = (added[s.prod] || 0) + s.crafts * s.yield;
+        }
+        let curCells = 0;
+        for (const [cid, cnt] of Object.entries(added)) {
+            if (cnt <= 0) continue;
+            curCells += Math.ceil(cnt / ST.stackLimit) * ITEMS[cid].area;
+        }
+        if (curCells > peakCells) peakCells = curCells;
+    }
+
+    const lockedArr = Array.from(locked);
+    const ok = lockedArr.length === 0 && Object.keys(missingBase).length === 0;
+    return { ok, steps, baseNeed, missingBase, locked: lockedArr, peakCells };
+}
+
+function calcMaxQty(rootKey, freeStock) {
+    let lo = 0, hi = 99;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (planRecipe(rootKey, mid, freeStock).ok) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+// ── 渲染：制造笔记（列表视图 / 网格视图）──
+function canDirectCraft(r, free) {
+    if (!r.unlocked) return false;
+    return Object.entries(r.mats).every(([cid, n]) => (free[cid] || 0) >= n);
+}
+
+function renderNotes() {
+    const { free } = getFreeStock();
+    const list = $('recipe-list');
+    list.innerHTML = '';
+    const visible = RECIPES.filter(r => !r.hidden && (!ST.filterUnlocked || r.unlocked));
+    const cats = [...new Set(visible.map(r => r.cat))];
+
+    cats.forEach(cat => {
+        const rows = visible.filter(r => r.cat === cat);
+        const okCnt = rows.filter(r => canDirectCraft(r, free)).length;
+        const hd = document.createElement('div');
+        hd.className = 'recipe-group-header';
+        hd.innerHTML = `<span>${cat}</span>` +
+            (okCnt > 0 ? `<span class="recipe-group-craftable">${okCnt}</span>` : '') +
+            `<span class="recipe-group-count">${rows.length}</span>`;
+        list.appendChild(hd);
+
+        if (ST.viewGrid) {
+            list.appendChild(buildGrid(rows, free));
+        } else {
+            rows.forEach(r => list.appendChild(buildRow(r, free)));
+        }
+    });
+}
+
+function makeQueueIconBtn(recipeKey) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cq-row-btn';
+    btn.title = '加入制作队列（自动拆解子配方）';
+    btn.setAttribute('aria-label', '加入制作队列');
+    btn.innerHTML = QUEUE_ICON_SVG;
+    btn.addEventListener('click', e => {
+        e.stopPropagation();
+        e.preventDefault();
+        openModal(recipeKey);
+    });
+    return btn;
+}
+
+function buildRow(r, free) {
+    const frag = document.createDocumentFragment();
+    const item = ITEMS[r.prod];
+    const el = document.createElement('div');
+    const can = canDirectCraft(r, free);
+    el.className = 'recipe-item' + (can ? ' can-craft' : '') + (!r.unlocked ? ' craft-locked' : '') + (ST.benchKey === r.key ? ' on-bench' : '');
+
+    const ic = document.createElement('div');
+    ic.className = 'recipe-icon';
+    ic.textContent = item.icon;
+    el.appendChild(ic);
+
+    const nm = document.createElement('span');
+    nm.className = 'recipe-item-name';
+    nm.textContent = item.name;
+    el.appendChild(nm);
+
+    // ★ 核心设计：仅已解锁配方在名称右侧显示入队小图标；未解锁完全不显示
+    if (r.unlocked) {
+        el.appendChild(makeQueueIconBtn(r.key));
+    } else {
+        const lk = document.createElement('span');
+        lk.className = 'recipe-lock-badge';
+        lk.title = r.lockReason || '未解锁';
+        lk.textContent = '🔒';
+        el.appendChild(lk);
+    }
+
+    const fav = document.createElement('span');
+    fav.className = 'recipe-fav' + (ST.favs.has(r.key) ? ' on' : '');
+    fav.textContent = ST.favs.has(r.key) ? '★' : '☆';
+    fav.addEventListener('click', e => {
+        e.stopPropagation();
+        if (ST.favs.has(r.key)) ST.favs.delete(r.key); else ST.favs.add(r.key);
+        renderNotes();
+    });
+    el.appendChild(fav);
+
+    const hasSub = Object.keys(r.mats).some(cid => !!RECIPE_BY_PROD[cid]);
+    if (hasSub) {
+        const exp = document.createElement('button');
+        exp.className = 'recipe-expand' + (ST.expanded.has(r.key) ? ' open' : '');
+        exp.innerHTML = '<span>▶</span>';
+        exp.addEventListener('click', e => {
+            e.stopPropagation();
+            if (ST.expanded.has(r.key)) ST.expanded.delete(r.key); else ST.expanded.add(r.key);
+            renderNotes();
+        });
+        el.appendChild(exp);
+    } else {
+        const ph = document.createElement('span');
+        ph.className = 'recipe-exp-ph';
+        el.appendChild(ph);
+    }
+
+    el.addEventListener('click', () => {
+        if (!r.unlocked) { toast(r.lockReason || '该配方未解锁', 'warn'); return; }
+        ST.benchKey = r.key;
+        renderBench();
+        renderNotes();
+    });
+    frag.appendChild(el);
+
+    if (hasSub && ST.expanded.has(r.key)) {
+        const sub = document.createElement('div');
+        sub.className = 'recipe-sub';
+        for (const [mCid, need] of Object.entries(r.mats)) {
+            const have = free[mCid] || 0;
+            const childR = RECIPE_BY_PROD[mCid];
+            const row = document.createElement('div');
+            row.className = 'sub-row';
+            row.innerHTML = `<span>${ITEMS[mCid].icon} ${ITEMS[mCid].name}</span>` +
+                (childR ? `<span class="sub-tag">${childR.unlocked ? '可合成' : '未解锁'}</span>` : '') +
+                `<span class="sub-have ${have < need ? 'lack' : ''}">${have}/${need}</span>`;
+            sub.appendChild(row);
+        }
+        frag.appendChild(sub);
+    }
+    return frag;
+}
+
+function buildGrid(rows, free) {
+    const grid = document.createElement('div');
+    grid.className = 'note-grid';
+    const cells = rows.map(r => {
+        const c = document.createElement('div');
+        const can = canDirectCraft(r, free);
+        c.className = 'note-cell' + (can ? ' can-craft' : '') + (!r.unlocked ? ' craft-locked' : '') + (ST.gridSel === r.key ? ' sel' : '');
+        c.textContent = ITEMS[r.prod].icon;
+        if (!r.unlocked) c.innerHTML += '<span class="lock-mini">🔒</span>';
+        c.title = ITEMS[r.prod].name;
+        c.addEventListener('click', () => {
+            ST.gridSel = ST.gridSel === r.key ? '' : r.key;
+            if (r.unlocked && ST.gridSel) { ST.benchKey = r.key; renderBench(); }
+            renderNotes();
+        });
+        grid.appendChild(c);
+        return c;
+    });
+    const idx = rows.findIndex(r => r.key === ST.gridSel);
+    if (idx >= 0) {
+        const r = rows[idx];
+        const drawer = document.createElement('div');
+        drawer.className = 'note-drawer';
+        const head = document.createElement('div');
+        head.className = 'note-drawer-head';
+        const can = canDirectCraft(r, free);
+        head.innerHTML = `<span>${ITEMS[r.prod].icon}</span><span class="note-drawer-name">${ITEMS[r.prod].name}</span>`;
+        if (r.unlocked) head.appendChild(makeQueueIconBtn(r.key));
+        const st = document.createElement('span');
+        st.className = 'note-drawer-state ' + (!r.unlocked ? 'locked' : can ? 'can' : 'lack');
+        st.textContent = !r.unlocked ? '未解锁' : can ? '可制造' : '缺材料';
+        head.appendChild(st);
+        drawer.appendChild(head);
+        const sub = document.createElement('div');
+        sub.className = 'recipe-sub';
+        sub.style.margin = '0';
+        for (const [mCid, need] of Object.entries(r.mats)) {
+            const have = free[mCid] || 0;
+            sub.innerHTML += `<div class="sub-row"><span>${ITEMS[mCid].icon} ${ITEMS[mCid].name}</span><span class="sub-have ${have < need ? 'lack' : ''}">${have}/${need}</span></div>`;
+        }
+        drawer.appendChild(sub);
+        const after = cells[Math.min(cells.length - 1, Math.floor(idx / 4) * 4 + 3)];
+        after.after(drawer);
+    }
+    return grid;
+}
+
+// ── 弹窗：点击一次算一次（零轮询）──
+function openModal(key) {
+    ST.modal = { open: true, key, qty: 1 };
+    $('cq-modal-mask').classList.add('open');
+    renderModal();
+    setTimeout(() => { $('m-qty').focus(); $('m-qty').select(); }, 10);
+}
+function closeModal() {
+    ST.modal.open = false;
+    $('cq-modal-mask').classList.remove('open');
+}
+
+function renderModal() {
+    if (!ST.modal.open) return;
+    const r = RECIPE_BY_KEY[ST.modal.key];
+    const item = ITEMS[r.prod];
+    const { free } = getFreeStock();
+    const maxQty = calcMaxQty(r.key, free);
+    const plan = planRecipe(r.key, ST.modal.qty, free);
+
+    $('m-icon').textContent = item.icon;
+    $('m-title').textContent = item.name;
+    $('m-sub').textContent = (r.yield > 1 ? `每次产出 ×${r.yield} · ` : '') + (item.furniture ? '家具成品将拆到玄关' : '成品自动入工作台抽屉');
+    $('m-qty').value = ST.modal.qty;
+    $('m-max').textContent = '最大 ' + maxQty;
+    $('m-max').disabled = maxQty <= 0;
+    $('m-max-hint').innerHTML = maxQty > 0
+        ? `按当前可用库存与基础材料，最多可做 <b>${maxQty}</b> 份`
+        : '当前条件下无法制作（请查看下方提示）';
+
+    const alerts = [];
+    if (plan.locked && plan.locked.length) {
+        alerts.push(`<div class="cq-alert err"><span class="cq-alert-ico">⛔</span><div>${plan.locked.map(n => `「<b>${n}</b>」配方未解锁`).join('、')}，无法自动补造子材料。</div></div>`);
+    }
+    const drawerFree = Math.max(0, ST.drawerCap - ST.drawerUsed);
+    if (plan.ok && plan.peakCells > drawerFree) {
+        alerts.push(`<div class="cq-alert warn"><span class="cq-alert-ico">⚠️</span><div><b>工作台抽屉空位可能不足</b>（当前剩 <b>${drawerFree}</b> 格，预计中间产物最多占 <b>${plan.peakCells}</b> 格）。抽屉满时成品会掉在地上，后续配方可能因找不到材料而暂停，建议先清理抽屉。</div></div>`);
+    }
+    $('m-alerts').innerHTML = alerts.join('');
+
+    $('m-plan-title').textContent = `将按顺序加入队列（共 ${plan.steps.length} 项）`;
+    $('m-plan-extra').textContent = `抽屉余 ${drawerFree} 格 · 预计峰值占 ${plan.peakCells} 格`;
+    $('m-plan-list').innerHTML = plan.steps.map((s, idx) => {
+        const tag = s.isTarget
+            ? '<span class="cq-step-tag goal">目标成品</span>'
+            : (s.usedStock > 0 ? `<span class="cq-step-tag">已用库存 ${s.usedStock}</span>` : '');
+        return `<div class="cq-plan-row ${s.isTarget ? 'target' : ''}">
+            <span class="cq-step-idx">${idx + 1}</span>
+            <span class="cq-step-name">${ITEMS[s.prod].icon} ${s.name}</span>
+            ${tag}
+            <span class="cq-step-qty">×${s.crafts}</span>
+        </div>`;
+    }).join('');
+
+    const matsEntries = Object.entries(plan.baseNeed);
+    $('m-mats-wrap').style.display = matsEntries.length ? '' : 'none';
+    $('m-mats-grid').innerHTML = matsEntries.map(([cid, need]) => {
+        const have = free[cid] || 0;
+        const miss = plan.missingBase[cid] || 0;
+        return `<span class="cq-mat-pill ${miss > 0 ? 'lack' : ''}">${ITEMS[cid].icon} ${ITEMS[cid].name} ${need}/${have}${miss > 0 ? `（缺 ${miss}）` : ''}</span>`;
+    }).join('');
+
+    $('m-ok').disabled = !plan.ok;
+    $('m-ok').textContent = plan.ok ? `确认入队（${plan.steps.length} 项）` : '无法入队';
+}
+
+function confirmEnqueue() {
+    const r = RECIPE_BY_KEY[ST.modal.key];
+    const { free } = getFreeStock();
+    const plan = planRecipe(r.key, ST.modal.qty, free);
+    if (!plan.ok) return;
+
+    const batchId = ST.nextBatchId++;
+    const targetName = ITEMS[r.prod].name;
+    plan.steps.forEach(s => {
+        ST.tasks.push({
+            id: ST.nextTaskId++,
+            batchId,
+            key: s.key,
+            name: s.name,
+            left: s.crafts,
+            total: s.crafts,
+            status: 'queued',
+            isSub: !s.isTarget,
+            forName: targetName,
+            prog: 0,
+            reason: '',
+        });
+    });
+    closeModal();
+    $('cq-panel').classList.add('open');
+    renderAll();
+    toast(`已一键入队 ${plan.steps.length} 项任务（目标：${targetName} ×${ST.modal.qty}）`);
+}
+
+// ── 队列取消：单条取消 + 取消整批 ──
+function cancelOne(id) {
+    const i = ST.tasks.findIndex(t => t.id === id);
+    if (i < 0) return;
+    const t = ST.tasks[i];
+    ST.tasks.splice(i, 1);
+    renderAll();
+    toast(`已取消单条任务：${t.name}`);
+}
+function cancelBatch(batchId) {
+    const before = ST.tasks.length;
+    const target = ST.tasks.find(t => t.batchId === batchId && !t.isSub) || ST.tasks.find(t => t.batchId === batchId);
+    ST.tasks = ST.tasks.filter(t => t.batchId !== batchId);
+    const removed = before - ST.tasks.length;
+    renderAll();
+    toast(`已取消整批任务（共 ${removed} 项：${target ? target.forName : ''}）`);
+}
+
+// ── 判断同批次是否有排在前面的任务处于 Blocked（防雪崩等待）──
+function isWaitingBatchDep(task) {
+    if (task.status !== 'queued') return false;
+    for (const t of ST.tasks) {
+        if (t.id === task.id) return false;
+        if (t.batchId === task.batchId && t.status === 'blocked') return true;
+    }
+    return false;
+}
+
+// ── 渲染：队列面板（按批次分组显示「取消整批」）──
+function renderQueue() {
+    const n = ST.tasks.length;
+    $('cq-badge').textContent = n; $('cq-badge').classList.toggle('zero', n === 0);
+    $('cq-pbadge').textContent = n; $('cq-pbadge').classList.toggle('zero', n === 0);
+    $('cq-dv').textContent = `${ST.drawerUsed} / ${ST.drawerCap} 格`;
+    $('cq-df').style.width = Math.min(100, ST.drawerUsed / ST.drawerCap * 100) + '%';
+
+    const list = $('cq-list');
+    if (!n) {
+        list.innerHTML = '<div class="cq-empty">队列为空<br>点击右侧配方名旁小图标加入队列，可随时关闭界面</div>';
+        return;
+    }
+
+    // 保持原始队列顺序，连续同 batchId 归入同一视觉块（若该批 >= 2 条显示批次头与「取消整批」）
+    const groups = [];
+    for (const t of ST.tasks) {
+        const last = groups[groups.length - 1];
+        if (last && last.batchId === t.batchId) last.items.push(t);
+        else groups.push({ batchId: t.batchId, forName: t.forName, items: [t] });
+    }
+
+    list.innerHTML = groups.map(g => {
+        const cards = g.items.map(t => {
+            const waitDep = isWaitingBatchDep(t);
+            const cls = t.status === 'making' ? ' making' : t.status === 'blocked' ? ' blocked' : waitDep ? ' waiting-dep' : '';
+            const idx = t.total - t.left + 1;
+            const stText = t.status === 'making' ? `制作中… ${t.prog | 0}%`
+                : t.status === 'blocked' ? `已挂起（${t.reason || '缺拆堆空格'}）`
+                : waitDep ? '等待前置恢复'
+                : '排队中';
+            const subNote = t.isSub ? `<div class="cq-subnote">用于：${t.forName}</div>` : '';
+            return `<div class="cq-task${cls}">
+                <div class="cq-top">
+                    <span class="cq-name">${ITEMS[RECIPE_BY_KEY[t.key].prod].icon} ${t.name}</span>
+                    <span class="cq-cnt">${idx} / ${t.total}</span>
+                    <button class="cq-cancel" data-one="${t.id}" title="取消本条">×</button>
+                </div>
+                <div class="cq-stt"><span class="cq-dot"></span><span class="s">${stText}</span></div>
+                ${subNote}
+                <div class="cq-bar"><i style="width:${t.prog}%"></i></div>
+            </div>`;
+        }).join('');
+
+        if (g.items.length >= 2) {
+            return `<div class="cq-batch-box">
+                <div class="cq-batch-head">
+                    <span class="b-title">目标：${g.forName}（${g.items.length} 项）</span>
+                    <button class="cq-batch-cancel" data-batch="${g.batchId}">取消整批</button>
+                </div>
+                ${cards}
+            </div>`;
+        }
+        return cards;
+    }).join('');
+
+    list.querySelectorAll('[data-one]').forEach(b => b.onclick = () => cancelOne(+b.dataset.one));
+    list.querySelectorAll('[data-batch]').forEach(b => b.onclick = () => cancelBatch(+b.dataset.batch));
+}
+
+function renderStock() {
+    const { res } = getFreeStock();
+    $('stock-list').innerHTML = Object.keys(ITEMS).filter(k => (ST.stock[k] || 0) > 0 || (res[k] || 0) > 0).map(k => {
+        const have = ST.stock[k] || 0;
+        const r = res[k] || 0;
+        return `<div class="stock-row"><span>${ITEMS[k].icon} ${ITEMS[k].name}</span><span class="s-val">${have}${r > 0 ? `<span class="s-res">(账-${r})</span>` : ''}</span></div>`;
+    }).join('');
+    $('proto-state').textContent = `抽屉余 ${Math.max(0, ST.drawerCap - ST.drawerUsed)} 格 · 堆叠上限 ${ST.stackLimit}`;
+}
+
+function renderBench() {
+    const grid = $('bench-grid');
+    grid.innerHTML = '';
+    const r = RECIPE_BY_KEY[ST.benchKey];
+    const mats = r ? Object.entries(r.mats) : [];
+    for (let i = 0; i < 30; i++) {
+        const c = document.createElement('div');
+        c.className = 'bench-cell';
+        if (i < mats.length) {
+            c.classList.add('filled');
+            c.textContent = ITEMS[mats[i][0]].icon + '×' + mats[i][1];
+        }
+        grid.appendChild(c);
+    }
+    $('bench-note').textContent = r
+        ? `已将「${ITEMS[r.prod].name}」单份材料摆上工作台（点小图标入队不会触发摆料）`
+        : '原工作台底部的「加入队列」按钮已移除，统一迁至右侧笔记';
+}
+
+function renderAll() {
+    renderStock();
+    renderNotes();
+    renderQueue();
+    renderBench();
+    if (ST.modal.open) renderModal();
+}
+
+// ── 轻量后台制作模拟（每 120ms 推一次进度条，看子配方依次做完喂给父配方）──
+setInterval(() => {
+    const mk = ST.tasks.find(t => t.status === 'making');
+    if (mk) {
+        mk.prog += 12;
+        if (mk.prog >= 100) {
+            const r = RECIPE_BY_KEY[mk.key];
+            for (const [mCid, n] of Object.entries(r.mats)) ST.stock[mCid] = Math.max(0, (ST.stock[mCid] || 0) - n);
+            ST.stock[r.prod] = (ST.stock[r.prod] || 0) + r.yield;
+            if (!ITEMS[r.prod].furniture) ST.drawerUsed = Math.min(ST.drawerCap, ST.drawerUsed + (ST.stackLimit > 1 ? 0 : ITEMS[r.prod].area));
+            mk.left--;
+            mk.prog = 0;
+            if (mk.left <= 0) ST.tasks = ST.tasks.filter(x => x.id !== mk.id);
+            else mk.status = 'queued';
+            renderAll();
+            return;
+        }
+        renderQueue();
+        return;
+    }
+    const next = ST.tasks.find(t => t.status === 'queued' && !isWaitingBatchDep(t));
+    if (next) {
+        const r = RECIPE_BY_KEY[next.key];
+        const ok = Object.entries(r.mats).every(([mCid, n]) => (ST.stock[mCid] || 0) >= n);
+        if (ok) { next.status = 'making'; next.prog = 5; }
+        else { next.status = 'blocked'; next.reason = '材料不足'; }
+        renderAll();
+    }
+}, 140);
+
+function toast(msg, kind = '') {
+    const el = document.createElement('div');
+    el.className = 'toast ' + kind;
+    el.textContent = msg;
+    $('toast-wrap').appendChild(el);
+    setTimeout(() => el.remove(), 2600);
+}
+
+// ── 事件绑定 ──
+const clampQty = v => Math.max(1, Math.min(99, parseInt(v, 10) || 1));
+$('m-minus').onclick = () => { ST.modal.qty = clampQty(ST.modal.qty - 1); renderModal(); };
+$('m-plus').onclick = () => { ST.modal.qty = clampQty(ST.modal.qty + 1); renderModal(); };
+$('m-qty').oninput = () => { ST.modal.qty = clampQty($('m-qty').value); renderModal(); };
+$('m-max').onclick = () => {
+    const maxQ = calcMaxQty(ST.modal.key, getFreeStock().free);
+    if (maxQ > 0) { ST.modal.qty = maxQ; renderModal(); }
+};
+$('m-ok').onclick = confirmEnqueue;
+$('m-cancel').onclick = closeModal;
+$('m-close').onclick = closeModal;
+$('cq-modal-mask').addEventListener('click', e => { if (e.target === $('cq-modal-mask')) closeModal(); });
+document.addEventListener('keydown', e => {
+    if (!ST.modal.open) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
+    if (e.key === 'Enter' && !$('m-ok').disabled) { e.preventDefault(); confirmEnqueue(); }
+});
+
+$('cq-head-btn').onclick = () => $('cq-panel').classList.toggle('open');
+$('cq-x').onclick = () => $('cq-panel').classList.remove('open');
+$('v-list').onclick = () => { ST.viewGrid = false; $('v-list').classList.add('on'); $('v-grid').classList.remove('on'); renderNotes(); };
+$('v-grid').onclick = () => { ST.viewGrid = true; $('v-grid').classList.add('on'); $('v-list').classList.remove('on'); renderNotes(); };
+$('f-all').onclick = () => { ST.filterUnlocked = false; $('f-all').classList.add('on'); $('f-unlocked').classList.remove('on'); renderNotes(); };
+$('f-unlocked').onclick = () => { ST.filterUnlocked = !ST.filterUnlocked; $('f-unlocked').classList.toggle('on', ST.filterUnlocked); $('f-all').classList.toggle('on', !ST.filterUnlocked); renderNotes(); };
+$('btn-clear').onclick = () => { ST.benchKey = ''; renderBench(); renderNotes(); };
+$('btn-craft').onclick = () => toast('前台官方制造按钮不受影响');
+
+// 原型控制按钮
+$('btn-sim-drawer').onclick = () => { ST.drawerUsed = ST.drawerCap - 4; renderAll(); toast('已将抽屉压到仅剩 4 格，现在点「HK 整理机器人包裹」或「电线×5」看警告条'); };
+$('btn-sim-stack').onclick = () => {
+    ST.stackLimit = ST.stackLimit === 1 ? 99 : 1;
+    $('btn-sim-stack').textContent = ST.stackLimit > 1 ? '切换堆叠 Mod：开（单格 99 件）' : '切换堆叠 Mod：关（单格 1 件）';
+    $('btn-sim-stack').classList.toggle('on', ST.stackLimit > 1);
+    renderAll();
+};
+$('btn-sim-half').onclick = () => { ST.stock.wire_fe += 5; ST.stock.cable += 2; renderAll(); toast('已增加现成 铁丝×5、电线×2，点「电线」或「机器人」看库存优先抵扣'); };
+$('btn-sim-block').onclick = () => {
+    const first = ST.tasks.find(t => t.status === 'making' || t.status === 'queued');
+    if (!first) { toast('请先入队一个多层配方再点此模拟', 'warn'); return; }
+    first.status = 'blocked'; first.reason = '容器无空格拆分堆叠材料'; first.prog = 0;
+    renderAll();
+    toast('队首子任务已模拟挂起——观察同批下游自动显示「等待前置恢复」而非连环报错');
+};
+$('btn-sim-reset').onclick = resetDemo;
+
+$('f-all').classList.add('on');
+resetDemo();
+</script>
+</body>
+</html>

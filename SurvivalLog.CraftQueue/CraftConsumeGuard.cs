@@ -66,18 +66,64 @@ internal static class CraftConsumeGuard
         _activeExpected = null;
     }
 
-    private static void TryCreateItemPrefix(long __0)
+    /// <summary>纯函数：核验在制材料实例是否仍在且数量精确吻合预期（防 TryCreateItem 报材料数据异常或配方不匹配）。</summary>
+    internal static bool ValidateExpectedCounts(
+        IReadOnlyDictionary<long, int> expected,
+        Func<long, int?> getCount,
+        out long badId,
+        out int actualCount,
+        out int expectedCount)
+    {
+        badId = 0;
+        actualCount = 0;
+        expectedCount = 0;
+        if (expected == null || expected.Count == 0 || getCount == null) return true;
+        foreach (var kv in expected)
+        {
+            int? cur = getCount(kv.Key);
+            if (!cur.HasValue || cur.Value != kv.Value)
+            {
+                badId = kv.Key;
+                actualCount = cur ?? 0;
+                expectedCount = kv.Value;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryCreateItemPrefix(long __0)
     {
         bool pushed = false;
         try
         {
             if (__0 != 0 && __0 == _activeFurnId && _activeExpected != null)
             {
+                var im = WorkbenchOps.IM();
+                if (im != null && !ValidateExpectedCounts(
+                        _activeExpected,
+                        id =>
+                        {
+                            var it = im.GetItemData(id);
+                            return it != null ? it.ItemCount : (int?)null;
+                        },
+                        out var badId, out var actual, out var expect))
+                {
+                    CraftQueuePlugin.Log?.LogWarning(
+                        $"[CraftQueue.Guard] 后台制作材料在制期间变动（item={badId} 现={actual} 预期={expect}），跳过官方异常弹窗并安全复位");
+                    WorkbenchOps.ResetFurnState(__0);
+                    return false;
+                }
                 _guardDepth++;
                 pushed = true;
             }
+            return true;
         }
-        catch { }
+        catch (Exception e)
+        {
+            CraftQueuePlugin.Log?.LogWarning("[CraftQueue.Guard] TryCreateItem 预检异常放行: " + e.Message);
+            return true;
+        }
         finally
         {
             (_pushFlags ??= new Stack<bool>()).Push(pushed);

@@ -19,6 +19,9 @@ public enum PickFail
 /// <summary>单份开工选料计划项（纯数据，可离线单测）。</summary>
 internal readonly record struct PickPlanItem(long Id, int ConfigId, int Take, bool NeedSplit);
 
+/// <summary>开工缺料明细项（纯数据，可离线单测）。</summary>
+internal readonly record struct ShortageItem(int ConfigId, int Have, int Need);
+
 /// <summary>
 /// 取料与账本核算器：
 /// - 入队不搬材料，按真实 ItemCount 总和减去 QueueState.ReservedCounts 核算余量；
@@ -26,27 +29,9 @@ internal readonly record struct PickPlanItem(long Id, int ConfigId, int Take, bo
 /// </summary>
 internal static class MaterialPicker
 {
-    private static readonly HashSet<int> NonStorageBagIds = new() { 1008, 1009, 1010, 2003 };
-    private static readonly HashSet<int> NonStorageFurnitureIds = new()
-        { 313, 80033, 80164, 1024, 1025, 1026, 1027, 1028, 42033, 66196, 330, 384, 389, 9126 };
-
-    private static bool _hasUiSnapshot;
-    private static List<long> _uiTabs = new();
-    private static List<long> _uiHomeStorages = new();
-    private static List<long> _cabinetOwners = new();
-    private static float _cabinetScanAt = -999f;
-
-    internal static void ResetCache()
-    {
-        _hasUiSnapshot = false;
-        _uiTabs = new List<long>();
-        _uiHomeStorages = new List<long>();
-        _cabinetOwners = new List<long>();
-        _cabinetScanAt = -999f;
-    }
+    internal static void ResetCache() => OwnerChainScanner.ResetCache();
 
     private static ItemManager IM() => BaseSingleton<BattleLogicWorld>.Instance._ItemManager;
-    private static AgentManager AM() => BaseSingleton<BattleLogicWorld>.Instance._AgentManager;
 
     private static ConfigManager CM()
     {
@@ -203,9 +188,34 @@ internal static class MaterialPicker
         return HasEnoughAfterReserve(avail, QueueState.ReservedCounts, unit, 1, out _);
     }
 
+    /// <summary>纯函数：统计候选池中不足单份需求的缺料明细。</summary>
+    internal static List<ShortageItem> ComputeShortages(
+        List<(long id, int cid, int cnt)> pool,
+        Dictionary<int, int> unit)
+    {
+        var lacks = new List<ShortageItem>();
+        if (unit == null || unit.Count == 0) return lacks;
+        var have = new Dictionary<int, int>();
+        if (pool != null)
+            for (int i = 0; i < pool.Count; i++)
+            {
+                var p = pool[i];
+                if (p.cnt <= 0) continue;
+                have.TryGetValue(p.cid, out var cur);
+                have[p.cid] = cur + p.cnt;
+            }
+        foreach (var kv in unit)
+        {
+            int h = have.TryGetValue(kv.Key, out var v) ? v : 0;
+            if (h < kv.Value) lacks.Add(new ShortageItem(kv.Key, h, kv.Value));
+        }
+        return lacks;
+    }
+
     /// <summary>
     /// 派发前现场取 1 份开工材料：
-    /// 仅对 PlanOnePortion 标为 NeedSplit 的大堆执行临拆，任一临拆失败自动回滚已拆部分（原子性）。
+    /// - NeedSplit 大堆执行临拆（优先暂存抽屉→后台台），任一失败原子回滚；
+    /// - 未拆堆单件顺手暂移至抽屉→后台台隔离保护（全满则安全留原地，不阻断开工）。
     /// </summary>
     public static bool AcquireForDispatch(
         Dictionary<int, int> unit,
@@ -214,12 +224,16 @@ internal static class MaterialPicker
         out List<long> itemIds,
         out Dictionary<long, int> expectedCounts,
         out List<SplitRecord> splits,
-        out PickFail fail)
+        out List<StagedMoveRecord> stagedMoves,
+        out PickFail fail,
+        out string failDetail)
     {
         itemIds = new List<long>();
         expectedCounts = new Dictionary<long, int>();
         splits = new List<SplitRecord>();
+        stagedMoves = new List<StagedMoveRecord>();
         fail = PickFail.None;
+        failDetail = "";
 
         var im = IM();
         var cm = CM();
@@ -252,6 +266,14 @@ internal static class MaterialPicker
         if (plan == null)
         {
             fail = PickFail.Shortage;
+            var lacks = ComputeShortages(pool, unit);
+            if (lacks.Count > 0)
+            {
+                var parts = new List<string>(lacks.Count);
+                for (int i = 0; i < lacks.Count; i++)
+                    parts.Add($"{ItemName(lacks[i].ConfigId)} {lacks[i].Have}/{lacks[i].Need}");
+                failDetail = "缺 " + string.Join("、", parts);
+            }
             return false;
         }
 
@@ -262,6 +284,8 @@ internal static class MaterialPicker
             var p = plan[i];
             if (!p.NeedSplit)
             {
+                if (ItemSplitOps.TryStageForCraft(im, cm, p.Id, drawerOwner, fallbackFurnId, out var moved))
+                    stagedMoves.Add(moved);
                 itemIds.Add(p.Id);
                 expectedCounts[p.Id] = p.Take;
                 continue;
@@ -269,6 +293,7 @@ internal static class MaterialPicker
             if (!ItemSplitOps.TrySplitForCraft(im, cm, p.Id, p.Take, drawerOwner, bagOwner, fallbackFurnId, out var newId, out var rec))
             {
                 ItemSplitOps.RollbackSplits(im, splits);
+                ItemSplitOps.RollbackStagedMoves(im, cm, stagedMoves);
                 itemIds.Clear();
                 expectedCounts.Clear();
                 fail = PickFail.NoSpace;
@@ -344,14 +369,7 @@ internal static class MaterialPicker
         return result;
     }
 
-    private static List<long> CollectOwners()
-    {
-        var bag = BagOwner();
-        var drawer = DrawerOwner();
-        TryRefreshUiSnapshot();
-        var fallback = _hasUiSnapshot ? null : CabinetOwners();
-        return BuildOwnerChain(bag, drawer, _hasUiSnapshot, _uiTabs, CraftFromHomeStorageEnabled(), _uiHomeStorages, fallback);
-    }
+    private static List<long> CollectOwners() => OwnerChainScanner.CollectOwners(BagOwner(), DrawerOwner());
 
     /// <summary>汇总取料容器序（纯函数，可单测）：背包最前、抽屉置尾、全程去重跳 0。</summary>
     internal static List<long> BuildOwnerChain(
@@ -388,93 +406,5 @@ internal static class MaterialPicker
         }
         Append(drawerOwner);
         return owners;
-    }
-
-    private static void TryRefreshUiSnapshot()
-    {
-        try
-        {
-            if (!BaseSingleton<ReduxUISystem>.IsInstanceCreated) return;
-            var rus = BaseSingleton<ReduxUISystem>.Instance;
-            if (rus == null || !rus.IsUIActive(QueueUi.ToolTableStateType)) return;
-            var st = rus.GetStateByUI(QueueUi.ToolTableStateType)?.TryCast<State_Web_ToolTable>();
-            var tabs = st?.CabinetTabs;
-            if (tabs == null) return;
-
-            var freshTabs = new List<long>(tabs.Count);
-            for (int i = 0; i < tabs.Count; i++)
-            {
-                long owner = 0;
-                try { owner = tabs[i]?.OwnerId?.Value ?? 0; } catch { }
-                if (owner != 0) freshTabs.Add(owner);
-            }
-
-            var freshHome = new List<long>();
-            var homes = st.HomeStorages;
-            if (homes != null)
-            {
-                for (int i = 0; i < homes.Count; i++)
-                {
-                    long owner = 0;
-                    try { var h = homes[i]; if (h != null) owner = h.OwnerId; } catch { }
-                    if (owner != 0) freshHome.Add(owner);
-                }
-            }
-
-            _uiTabs = freshTabs;
-            _uiHomeStorages = freshHome;
-            _hasUiSnapshot = true;
-        }
-        catch { }
-    }
-
-    private static bool CraftFromHomeStorageEnabled()
-    {
-        try
-        {
-            return BaseSingleton<SettingManager>.IsInstanceCreated &&
-                   BaseSingleton<SettingManager>.Instance.GetCraftFromHomeStorage();
-        }
-        catch { return false; }
-    }
-
-    private static List<long> CabinetOwners()
-    {
-        var now = UnityEngine.Time.unscaledTime;
-        if (now - _cabinetScanAt < 5f) return _cabinetOwners;
-        _cabinetScanAt = now;
-        var fresh = new List<long>();
-        try
-        {
-            var am = AM();
-            var cm = CM();
-            var dict = cm?._Config_Furniture_Dict;
-            int mapId = 0;
-            try { mapId = am.GetHomeMapId(); } catch { }
-            if (mapId == 0 || dict == null) return _cabinetOwners = fresh;
-            Il2CppSystem.Collections.Generic.List<Furniture> withBag = null;
-            try { withBag = am.GetFurnituresWithBag(mapId, true, true, false); } catch { }
-            if (withBag == null) return _cabinetOwners = fresh;
-            for (int i = 0; i < withBag.Count; i++)
-            {
-                Furniture furn = null;
-                try { furn = withBag[i]; } catch { continue; }
-                if (furn == null) continue;
-                long ownerId; int cfgId;
-                try { ownerId = furn.InstanceId; cfgId = furn.AgentConfigId; } catch { continue; }
-                if (ownerId == 0 || NonStorageFurnitureIds.Contains(cfgId)) continue;
-                Config_Furniture cfg = null;
-                try { dict.TryGetValue(cfgId, out cfg); } catch { }
-                int bagId = 0;
-                try { if (cfg != null) bagId = cfg.BagId; } catch { }
-                if (bagId <= 0 || NonStorageBagIds.Contains(bagId)) continue;
-                fresh.Add(ownerId);
-            }
-        }
-        catch (Exception e)
-        {
-            CraftQueuePlugin.Log.LogWarning("[CraftQueue.Picker] 柜子扫描异常: " + e.Message);
-        }
-        return _cabinetOwners = fresh;
     }
 }

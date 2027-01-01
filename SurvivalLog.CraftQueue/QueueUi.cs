@@ -7,24 +7,27 @@ using System.Reflection;
 using System.Text;
 using GameCore.HotUpdate;
 using GameCore.HotUpdate.ReduxUI;
-using HarmonyLib;
 using Vuplex.WebView;
 
 namespace SurvivalLog.CraftQueue;
 
 /// <summary>
 /// WebUI 注入与事件桥接：
-/// - 主通道：Harmony Prefix 拦截 WebUILayer.OnMessageFromJS（RVA 0x459AC30，事件委托不可内联），
-///   截获 ToolTable 发出的 CQ_CMD（协议 3\x1E...\x1ECQ_CMD\x1Ejson），零轮询直达主线程消费；
-/// - 降级兜底：若桥接 Hook 异常未装上，自动回退原有 0.5s window.__CQ__.drain()；
+/// - 主通道：向 ToolTable 的官方 WebUIVm 实例原生注册 "CQ_CMD" 回调（WebUIVm.RegisterCallback），
+///   Root 文档经 window.vuplex.postMessage('3\x1EToolTable\x1ECQ_CMD\x1E...') 当帧直达，零 Harmony、零轮询；
+/// - 降级兜底：若 WebUIVm 回调注册异常，自动回退原有 0.5s window.__CQ__.drain()；
 /// - 单参 ExecuteJavaScript 在本机 Vuplex 下静默丢弃，所有推送必须走带回调重载。
 /// </summary>
 internal static class QueueUi
 {
-    private const string CmdMarker = "\x1ECQ_CMD\x1E";
+    private const string CmdType = "CQ_CMD";
 
     private static readonly ConcurrentQueue<string> _bridgeInbox = new();
-    private static bool _bridgeInstalled;
+    private static WebUIVm _boundVm;
+    private static Il2CppSystem.Action<string> _vmCmdCb;
+    private static bool _vmBoundEver;
+    private static bool _cmdLoggedOnce;
+
     private static string _bootstrap;
     private static bool _bootstrapFailed;
     private static float _nextPoll;
@@ -50,56 +53,64 @@ internal static class QueueUi
                 if (r == "CQ_OK") _live = true;
             }));
 
-    /// <summary>挂接 WebUILayer.OnMessageFromJS 截获 CQ_CMD，实现零轮询事件直推。</summary>
-    internal static void InstallBridge()
-    {
-        if (_bridgeInstalled) return;
-        try
-        {
-            var target = AccessTools.Method(
-                typeof(WebUILayer),
-                "OnMessageFromJS",
-                new[] { typeof(Il2CppSystem.Object), typeof(EventArgs<string>) });
-            if (target == null)
-            {
-                CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] OnMessageFromJS 未找到，命令通道自动降级为 0.5s drain");
-                return;
-            }
-            var h = new Harmony("com.local.survivallog.craftqueue.uibridge");
-            h.Patch(target, prefix: new HarmonyMethod(typeof(QueueUi), nameof(OnMessageFromJsPrefix)));
-            _bridgeInstalled = true;
-            CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 零轮询事件桥接已装上（WebUILayer.OnMessageFromJS）");
-        }
-        catch (Exception e)
-        {
-            CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 事件桥接安装异常（降级 drain）: " + e.Message);
-        }
-    }
-
-    private static bool OnMessageFromJsPrefix(Il2CppSystem.Object sender, EventArgs<string> eventArgs)
-    {
-        try
-        {
-            var raw = eventArgs?.Value;
-            if (string.IsNullOrEmpty(raw)) return true;
-            int idx = raw.IndexOf(CmdMarker, StringComparison.Ordinal);
-            if (idx < 0) return true;
-            var json = raw.Substring(idx + CmdMarker.Length);
-            if (!string.IsNullOrEmpty(json)) _bridgeInbox.Enqueue(json);
-            return false;
-        }
-        catch { return true; }
-    }
-
     internal static void FastPoll()
     {
-        // 主通道收件箱帧级消费：空时 1 次无锁判断，有点击指令时当帧主线程立刻执行（零轮询）
+        // 工作台打开当帧即向 WebUIVm 原生注册 CQ_CMD 回调（幂等，零轮询）
+        EnsureVmCallback();
+        // 主线程帧级消费收件箱：空时 1 次无锁判断，点击事件当帧立即响应
         DrainBridgeInbox();
 
         if (UnityEngine.Time.unscaledTime < _nextPoll) return;
         _nextPoll = UnityEngine.Time.unscaledTime + 0.5f;
         try { Poll(); }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 轮询异常: " + e.Message); }
+    }
+
+    private static void EnsureVmCallback()
+    {
+        try
+        {
+            if (!BaseSingleton<ReduxUISystem>.IsInstanceCreated) return;
+            var layer = BaseSingleton<ReduxUISystem>.Instance?.GetWebUILayer();
+            if (layer == null) return;
+            if (!layer.GetWebUI(ToolTableStateType, out var vm) || vm == null)
+            {
+                _boundVm = null;
+                return;
+            }
+            if (ReferenceEquals(vm, _boundVm))
+            {
+                // 防御 OnClearBinder 后同实例回调被清空
+                var map = vm.callbackMap;
+                if (map != null && map.ContainsKey(CmdType)) return;
+            }
+
+            _vmCmdCb ??= Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
+                new Action<string>(OnVmCommand));
+            vm.RegisterCallback(CmdType, _vmCmdCb);
+            _boundVm = vm;
+            if (!_vmBoundEver)
+            {
+                _vmBoundEver = true;
+                CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 已向 WebUI_ToolTable 原生注册 CQ_CMD 回调（零轮询事件直推）");
+            }
+        }
+        catch (Exception e)
+        {
+            if (!_vmBoundEver)
+                CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] WebUIVm 回调注册异常: " + e.Message);
+        }
+    }
+
+    private static void OnVmCommand(string jsonData)
+    {
+        if (string.IsNullOrEmpty(jsonData)) return;
+        if (!_cmdLoggedOnce)
+        {
+            _cmdLoggedOnce = true;
+            CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 首次收到 CQ_CMD 原生回调");
+        }
+        _bridgeInbox.Enqueue(jsonData);
     }
 
     private static void DrainBridgeInbox()
@@ -128,8 +139,8 @@ internal static class QueueUi
         if (_bootstrap == null && !_bootstrapFailed) _bootstrap = ReadBootstrap();
         if (_bootstrap == null) { _bootstrapFailed = true; return; }
 
-        // 仅当事件直推桥未装上时才走 0.5s drain 降级兜底
-        if (!_bridgeInstalled)
+        // 仅当原生回调从未成功绑定时才走 0.5s drain 兜底
+        if (!_vmBoundEver)
         {
             if (_drainCb == null)
                 _drainCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
@@ -155,9 +166,8 @@ internal static class QueueUi
         }
         else
         {
-            var bridgeFlag = _bridgeInstalled ? "window.__CQ_BRIDGE__=1," : "window.__CQ_BRIDGE__=0,";
             var boot = _bootstrap.TrimEnd(';', ' ', '\r', '\n', '\t');
-            try { web.ExecuteJavaScript("(" + bridgeFlag + "(window.__CQ__||(" + boot + ")),window.__CQ__?'CQ_OK':'CQ_BAD')", Ack); } catch { }
+            try { web.ExecuteJavaScript("(window.__CQ_BRIDGE__=1,(window.__CQ__||(" + boot + ")),window.__CQ__?'CQ_OK':'CQ_BAD')", Ack); } catch { }
         }
 
         WatchStateProps();
@@ -192,7 +202,6 @@ internal static class QueueUi
         return sb.ToString();
     }
 
-    /// <summary>降级 drain 通道命令消费。</summary>
     private static void OnDrain(string result)
     {
         try
@@ -207,7 +216,6 @@ internal static class QueueUi
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 命令解析异常: " + e.Message + " raw=" + result); }
     }
 
-    /// <summary>执行单条前端指令；返回 true 表示队列状态有变更需要立即回推快照。</summary>
     private static bool HandleSingleCommand(string op, string seg)
     {
         if (op == "preview")
@@ -362,8 +370,8 @@ internal static class QueueUi
             var cur = ttm.GetToolTableState(st.CurrentFurnitureId);
             if (cur == HandMadeState.Making || cur == HandMadeState.WaitingReceive || cur == HandMadeState.NoReceive)
                 return;
-            st.IsCrafting.Value = false;
-            st.ResultShow.Value = false;
+            if (st.IsCrafting != null) st.IsCrafting.Value = false;
+            if (st.ResultShow != null) st.ResultShow.Value = false;
             st.HandMadeState = HandMadeState.Idle;
             CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 队列弹窗已在推送层掐断");
         }
@@ -441,9 +449,13 @@ internal static class QueueUi
             var prefix = asm.GetName().Name + ".";
             var page = ReadResource(asm, prefix + "queueui.page.js");
             if (string.IsNullOrEmpty(page)) return null;
+            var plan = ReadResource(asm, prefix + "queueui.plan.js");
             var picker = ReadResource(asm, prefix + "queueui.picker.js");
             if (string.IsNullOrEmpty(picker)) return page;
-            return "(function(){" + page.Trim() + "\n" + picker.Trim() + "})()";
+            var body = page.Trim()
+                + (string.IsNullOrEmpty(plan) ? "" : "\n" + plan.Trim())
+                + "\n" + picker.Trim();
+            return "(function(){" + body + "})()";
         }
         catch (Exception e)
         {
