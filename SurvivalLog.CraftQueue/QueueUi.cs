@@ -13,16 +13,16 @@ namespace SurvivalLog.CraftQueue;
 
 /// <summary>
 /// WebUI 注入与事件桥接：
-/// - 主通道：向 ToolTable 的官方 WebUIVm 实例原生注册 "CQ_CMD" 回调（WebUIVm.RegisterCallback），
-///   Root 文档经 window.vuplex.postMessage('3\x1EToolTable\x1ECQ_CMD\x1E...') 当帧直达，零 Harmony、零轮询；
-/// - 降级兜底：若 WebUIVm 回调注册异常，自动回退原有 0.5s window.__CQ__.drain()；
-/// - 单参 ExecuteJavaScript 在本机 Vuplex 下静默丢弃，所有推送必须走带回调重载。
+/// - 主通道：Harmony Prefix 拦截 HandleMessageEmitted 接收 "__CQ__:" 主动消息（ready/ui/cmd）与 Root 重载信号，
+///   C#→JS 全部走双参 ExecuteJavaScript(js, null)（type 15），零 type 16、零轮询；
+/// - 降级兜底：若主动通知桥安装失败，自动回退 WebUIVm 原生回调与 0.5s ui()/drain() 轮询。
 /// </summary>
 internal static class QueueUi
 {
     private const string CmdType = "CQ_CMD";
 
     private static readonly ConcurrentQueue<string> _bridgeInbox = new();
+    private static IntPtr _lastWebPtr;
     private static WebUIVm _boundVm;
     private static Il2CppSystem.Action<string> _vmCmdCb;
     private static bool _vmBoundEver;
@@ -53,17 +53,34 @@ internal static class QueueUi
                 if (r == "CQ_OK") _live = true;
             }));
 
+    internal static void EnqueueBridgeMessage(string msg)
+    {
+        if (!string.IsNullOrEmpty(msg)) _bridgeInbox.Enqueue(msg);
+    }
+
     internal static void FastPoll()
     {
-        // 工作台打开当帧即向 WebUIVm 原生注册 CQ_CMD 回调（幂等，零轮询）
+        CheckWebViewLifecycle(GetWebView());
+        // 工作台打开当帧即向 WebUIVm 原生注册 CQ_CMD 回调（作为降级与兼容通道）
         EnsureVmCallback();
-        // 主线程帧级消费收件箱：空时 1 次无锁判断，点击事件当帧立即响应
+        // 主线程帧级消费收件箱：空时 1 次无锁判断，点击事件与可见态变化当帧立即响应
         DrainBridgeInbox();
 
         if (UnityEngine.Time.unscaledTime < _nextPoll) return;
         _nextPoll = UnityEngine.Time.unscaledTime + 0.5f;
         try { Poll(); }
         catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 轮询异常: " + e.Message); }
+    }
+
+    private static void CheckWebViewLifecycle(IWebView web)
+    {
+        IntPtr ptr = web != null ? web.Pointer : IntPtr.Zero;
+        if (ptr == _lastWebPtr) return;
+        _lastWebPtr = ptr;
+        _live = false;
+        _uiVisible = false;
+        _lastSig = "";
+        if (ptr != IntPtr.Zero) _nextPoll = 0f;
     }
 
     private static void EnsureVmCallback()
@@ -110,17 +127,47 @@ internal static class QueueUi
             _cmdLoggedOnce = true;
             CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 首次收到 CQ_CMD 原生回调");
         }
-        _bridgeInbox.Enqueue(jsonData);
+        _bridgeInbox.Enqueue("cmd:" + jsonData);
     }
 
     private static void DrainBridgeInbox()
     {
         bool anyMutated = false;
+        bool needSnapshot = false;
         int guard = 0;
-        while (guard++ < 16 && _bridgeInbox.TryDequeue(out var json))
+        while (guard++ < 32 && _bridgeInbox.TryDequeue(out var msg))
         {
             try
             {
+                if (msg == "reload")
+                {
+                    _live = false;
+                    _uiVisible = false;
+                    _lastSig = "";
+                    _nextPoll = 0f;
+                    continue;
+                }
+                if (msg == "ready")
+                {
+                    _ackCount++;
+                    if (_ackCount == 1)
+                        CraftQueuePlugin.Log.LogInfo("[CraftQueue.Ui] 首次 JS 注入握手确认: CQ_OK");
+                    _live = true;
+                    if (_uiVisible) { _lastSig = ""; needSnapshot = true; }
+                    continue;
+                }
+                if (msg.StartsWith("ui:", StringComparison.Ordinal) && msg.Length >= 4)
+                {
+                    _live = true;
+                    bool visible = msg[3] == '2';
+                    if (visible != _uiVisible)
+                    {
+                        _uiVisible = visible;
+                        if (visible) { _lastSig = ""; needSnapshot = true; }
+                    }
+                    continue;
+                }
+                var json = msg.StartsWith("cmd:", StringComparison.Ordinal) ? msg.Substring(4) : msg;
                 var op = ExtractStr(json, "op");
                 if (HandleSingleCommand(op, json)) anyMutated = true;
             }
@@ -129,7 +176,7 @@ internal static class QueueUi
                 CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] 事件命令处理异常: " + e.Message);
             }
         }
-        if (anyMutated) PushSnapshotNow();
+        if (anyMutated || needSnapshot) PushSnapshotNow();
     }
 
     private static void Poll()
@@ -139,35 +186,46 @@ internal static class QueueUi
         if (_bootstrap == null && !_bootstrapFailed) _bootstrap = ReadBootstrap();
         if (_bootstrap == null) { _bootstrapFailed = true; return; }
 
-        // 仅当原生回调从未成功绑定时才走 0.5s drain 兜底
-        if (!_vmBoundEver)
+        if (QueueMessageBridge.Installed)
         {
-            if (_drainCb == null)
-                _drainCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
-                    new Action<string>(OnDrain));
-            try { web.ExecuteJavaScript("window.__CQ__&&__CQ__.drain()", _drainCb); } catch { }
-        }
-
-        if (_live)
-        {
-            if (_probeCb == null)
-                _probeCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
-                    new Action<string>(r =>
-                    {
-                        if (r != "2" && r != "1") { _live = false; return; }
-                        bool visible = r == "2";
-                        if (visible != _uiVisible)
-                        {
-                            _uiVisible = visible;
-                            if (visible) _lastSig = "";
-                        }
-                    }));
-            try { web.ExecuteJavaScript("window.__CQ__?__CQ__.ui():0", _probeCb); } catch { _live = false; }
+            if (!_live)
+            {
+                var boot = _bootstrap.TrimEnd(';', ' ', '\r', '\n', '\t');
+                Exec(web, "window.__CQ_MSG_BRIDGE__=1;window.__CQ_BRIDGE__=1;if(!window.__CQ__){" + boot + "}if(window.__CQ__&&window.__CQ__._notifyReady)window.__CQ__._notifyReady();");
+            }
         }
         else
         {
-            var boot = _bootstrap.TrimEnd(';', ' ', '\r', '\n', '\t');
-            try { web.ExecuteJavaScript("(window.__CQ_BRIDGE__=1,(window.__CQ__||(" + boot + ")),window.__CQ__?'CQ_OK':'CQ_BAD')", Ack); } catch { }
+            // 仅当主动桥未安装且原生回调从未成功绑定时才走 0.5s drain 兜底
+            if (!_vmBoundEver)
+            {
+                if (_drainCb == null)
+                    _drainCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
+                        new Action<string>(OnDrain));
+                try { web.ExecuteJavaScript("window.__CQ__&&__CQ__.drain()", _drainCb); } catch { }
+            }
+
+            if (_live)
+            {
+                if (_probeCb == null)
+                    _probeCb = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Action<string>>(
+                        new Action<string>(r =>
+                        {
+                            if (r != "2" && r != "1") { _live = false; return; }
+                            bool visible = r == "2";
+                            if (visible != _uiVisible)
+                            {
+                                _uiVisible = visible;
+                                if (visible) _lastSig = "";
+                            }
+                        }));
+                try { web.ExecuteJavaScript("window.__CQ__?__CQ__.ui():0", _probeCb); } catch { _live = false; }
+            }
+            else
+            {
+                var boot = _bootstrap.TrimEnd(';', ' ', '\r', '\n', '\t');
+                try { web.ExecuteJavaScript("(window.__CQ_BRIDGE__=1,(window.__CQ__||(" + boot + ")),window.__CQ__?'CQ_OK':'CQ_BAD')", Ack); } catch { }
+            }
         }
 
         WatchStateProps();
@@ -178,7 +236,7 @@ internal static class QueueUi
         _lastSig = sig;
         var snap = QueueState.SnapshotJson();
         QueueState.JustFinishedTaskId = 0;
-        web.ExecuteJavaScript("window.__CQ__&&__CQ__.setData(" + QuoteJs(snap) + ")", Ack);
+        Exec(web, "window.__CQ__&&__CQ__.setData(" + QuoteJs(snap) + ")");
     }
 
     private static string BuildSnapshotSig()
@@ -267,7 +325,7 @@ internal static class QueueUi
         {
             var web = GetWebView();
             if (web == null || string.IsNullOrEmpty(previewJson)) return;
-            web.ExecuteJavaScript("window.__CQ__&&__CQ__.setPreview&&__CQ__.setPreview(" + QuoteJs(previewJson) + ")", Ack);
+            Exec(web, "window.__CQ__&&__CQ__.setPreview&&__CQ__.setPreview(" + QuoteJs(previewJson) + ")");
         }
         catch (Exception e)
         {
@@ -403,9 +461,16 @@ internal static class QueueUi
             var snap = QueueState.SnapshotJson();
             _lastSig = BuildSnapshotSig();
             QueueState.JustFinishedTaskId = 0;
-            web.ExecuteJavaScript("window.__CQ__&&__CQ__.setData(" + QuoteJs(snap) + ")", Ack);
+            Exec(web, "window.__CQ__&&__CQ__.setData(" + QuoteJs(snap) + ")");
         }
         catch { }
+    }
+
+    private static void Exec(IWebView web, string js)
+    {
+        if (web == null) return;
+        try { web.ExecuteJavaScript(js, null); }
+        catch (Exception e) { CraftQueuePlugin.Log.LogWarning("[CraftQueue.Ui] ExecuteJavaScript 异常: " + e.Message); }
     }
 
     internal static int ExtractInt(string json, string field)

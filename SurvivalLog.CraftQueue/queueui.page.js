@@ -47,6 +47,23 @@
         '.cq-drawer .bar{height:5px;border-radius:3px;background:rgba(0,0,0,.5);overflow:hidden}.cq-drawer .bar i{display:block;height:100%;background:linear-gradient(90deg,#b8830a,#FFC107);transition:width .3s}'
     ].join('');
 
+    var lastUiState = 0;
+    function postBridge(msg) {
+        if (!window.__CQ_MSG_BRIDGE__) return false;
+        try {
+            if (window.vuplex && window.vuplex.postMessage) {
+                window.vuplex.postMessage('__CQ__:' + msg);
+                return true;
+            }
+        } catch (e) { }
+        return false;
+    }
+    function reportUi(force) {
+        var st = findToolTable() ? 2 : 1;
+        if (!force && st === lastUiState) return;
+        if (postBridge('ui:' + st)) lastUiState = st;
+    }
+
     var CQ = {
         data: null,
         dataAt: 0,
@@ -59,6 +76,10 @@
         onPreview: null,
 
         ui: function () { return findToolTable() ? 2 : 1; },
+        _notifyReady: function () {
+            postBridge('ready');
+            reportUi(true);
+        },
         drain: function () {
             if (!CQ.cmds.length) return '';
             var out = JSON.stringify(CQ.cmds);
@@ -76,6 +97,7 @@
         },
         sendCmd: function (win, obj) {
             void win;
+            if (window.__CQ_MSG_BRIDGE__ && postBridge('cmd:' + JSON.stringify(obj))) return;
             if (window.__CQ_BRIDGE__ && CQ.postProto('CQ_CMD', obj)) return;
             CQ.cmds.push(obj);
         },
@@ -315,9 +337,9 @@
 
     function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
 
-    // 轻量 500ms 自愈：处理 iframe 重开补挂，以及 iframe 外部关闭时释放弹窗与热键锁
-    setInterval(function () {
+    function syncToolTable() {
         var f = findToolTable();
+        reportUi(false);
         if (!f) {
             for (var i = 0; i < CQ.unmountHooks.length; i++) { try { CQ.unmountHooks[i](); } catch (e) { } }
             return;
@@ -327,5 +349,42 @@
             mount(f.doc, f.win);
             if (CQ.data) render(f.doc, f.win);
         }
-    }, 500);
+    }
+
+    var _syncRaf = 0;
+    function scheduleSync() {
+        if (_syncRaf) return;
+        _syncRaf = (window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); })(function () {
+            _syncRaf = 0;
+            hookToolTableLoad();
+            syncToolTable();
+        });
+    }
+
+    function hookToolTableLoad() {
+        try {
+            var el = document.getElementById('ToolTable');
+            if (el && el.tagName === 'IFRAME' && !el.__cqLoadHooked) {
+                el.__cqLoadHooked = true;
+                el.addEventListener('load', function () {
+                    scheduleSync();
+                    setTimeout(scheduleSync, 80);
+                });
+            }
+        } catch (e) { }
+    }
+
+    if (typeof MutationObserver === 'function' && document.body) {
+        try {
+            var obs = new MutationObserver(scheduleSync);
+            obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+        } catch (e) { }
+    }
+    window.addEventListener('vuplexready', function () {
+        if (window.__CQ_MSG_BRIDGE__) CQ._notifyReady();
+    });
+
+    // 轻量 500ms 自愈：兜底处理 iframe 异步挂载与重开补挂
+    hookToolTableLoad();
+    setInterval(function () { hookToolTableLoad(); syncToolTable(); }, 500);
 })();

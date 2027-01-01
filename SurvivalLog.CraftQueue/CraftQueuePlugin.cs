@@ -28,7 +28,7 @@ public sealed class CraftQueuePlugin : BasePlugin
 {
     public const string Guid = "com.local.survivallog.craftqueue";
     public const string Name = "CraftQueue";
-    public const string Version = "1.1.0";
+    public const string Version = "1.1.1";
 
     internal static new ManualLogSource Log;
     internal static ConfigEntry<bool> CfgEnabled; // ModCenter 启停键（不在清单展示）
@@ -51,6 +51,7 @@ public sealed class CraftQueuePlugin : BasePlugin
         var go = new GameObject("CraftQueue.Ticker");
         Object.DontDestroyOnLoad(go);
         go.AddComponent<QueueTicker>();
+        QueueMessageBridge.Install();
         CraftGate.Install();
         CraftConsumeGuard.Install();
 
